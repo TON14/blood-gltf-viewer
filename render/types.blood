@@ -1,0 +1,133 @@
+namespace gltf_render
+
+pub const MAX_FRAMEBUFFER_DIM: u32 = 4096
+pub const DEFAULT_MAX_ATLAS_BYTES: u64 = 134217728 // 128 MiB
+
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(move message: str) -> Error {
+    Error { message }
+}
+
+pub struct NamedFile {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3
+    pub yfov: f32
+    pub znear: f32
+    pub zfar: f32
+}
+
+pub fn Camera.default() -> Camera {
+    Camera {
+        eye: math.Vec3.new(2.0, 1.2, 2.8),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        yfov: 0.7853981633974483,
+        znear: 0.01,
+        zfar: 1000.0,
+    }
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub bg_rgba: [u8; 4]
+    pub unlit_mode: bool
+    pub anim_index: Option<u64>
+    pub time_sec: f32
+    pub key_light_dir: math.Vec3
+    pub ambient_strength: f32
+}
+
+pub fn RenderConfig.default() -> RenderConfig {
+    RenderConfig {
+        bg_rgba: [24, 26, 32, 255],
+        unlit_mode: false,
+        anim_index: .Some(0),
+        time_sec: 0.0,
+        key_light_dir: math.Vec3.new(0.45, 0.75, 0.50).normalize_or_zero(),
+        ambient_strength: 0.35,
+    }
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub mesh_count: u64
+    pub tri_count: u64
+    pub drawn_tris: u64
+    pub culled_tris: u64
+    pub tex_count: u64
+    pub tex_skipped: u64
+    pub anim_count: u64
+    pub anim_duration: f32
+}
+
+pub fn RenderStats.empty() -> RenderStats {
+    RenderStats {
+        mesh_count: 0,
+        tri_count: 0,
+        drawn_tris: 0,
+        culled_tris: 0,
+        tex_count: 0,
+        tex_skipped: 0,
+        anim_count: 0,
+        anim_duration: 0.0,
+    }
+}
+
+pub struct Framebuffer {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+    pub depth: Vec<f32>
+    pub stats: RenderStats
+}
+
+pub fn Framebuffer.new(w: u32, h: u32) -> Framebuffer fails { Error } {
+    if w == 0 || h == 0 || w > MAX_FRAMEBUFFER_DIM || h > MAX_FRAMEBUFFER_DIM {
+        fail Error.new("framebuffer dimensions out of range (1..=4096)")
+    }
+    let npix = w.to_u64() * h.to_u64()
+    let pixels = std.bytes.Bytes.zeroed(npix * 4).into_vec()
+    let depth = Vec.filled<f32>(npix, 1.0)
+    Framebuffer { w, h, pixels, depth, stats: RenderStats.empty() }
+}
+
+pub fn Framebuffer.clear(mut fb: Framebuffer, bg: [u8; 4]) {
+    let npix = fb.w.to_u64() * fb.h.to_u64()
+    for i in 0..npix {
+        let base = i * 4
+        fb.pixels[base] = bg[0]
+        fb.pixels[base + 1] = bg[1]
+        fb.pixels[base + 2] = bg[2]
+        fb.pixels[base + 3] = bg[3]
+        fb.depth[i] = 1.0
+    }
+    fb.stats = RenderStats.empty()
+}
+
+pub fn Framebuffer.to_png(fb: Framebuffer) -> Vec<u8> fails { Error } {
+    let img = image.Image { w: fb.w, h: fb.h, pixels: fb.pixels.clone() }
+    try {
+        image.png_encode(img)?
+    } catch {
+        e => fail Error.new("PNG encode failed: ${e}")
+    }
+}
+
+pub fn Framebuffer.into_png(move fb: Framebuffer) -> Vec<u8> fails { Error } {
+    let img = image.Image { w: fb.w, h: fb.h, pixels: move fb.pixels }
+    try {
+        image.png_encode(img)?
+    } catch {
+        e => fail Error.new("PNG encode failed: ${e}")
+    }
+}

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>blood-gltf-viewer — Pure Blood CPU PBR (WASM)</title>
+<style>
+  :root {
+    --bg: #12151c;
+    --panel: #1a1f29;
+    --border: #2a3140;
+    --text: #e6ebf5;
+    --muted: #8b95a7;
+    --accent: #4aa8ff;
+    --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: 0.2px; }
+  .badge { font-size: 11px; color: var(--accent); border: 1px solid #2b4e73; padding: 2px 7px; border-radius: 999px; }
+  .controls { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+  button, label.btn {
+    background: #222836; color: var(--text); border: 1px solid var(--border);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
+  }
+  button:hover, label.btn:hover { border-color: var(--accent); }
+  button.active { background: #1e3754; border-color: var(--accent); }
+  select {
+    background: #222836; color: var(--text); border: 1px solid var(--border);
+    padding: 4px 8px; border-radius: 6px; font-size: 12px;
+  }
+  main { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; }
+  canvas {
+    width: min(92vw, 880px); height: min(80vh, 660px); object-fit: contain;
+    image-rendering: pixelated; cursor: grab; border-radius: 6px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    background: #181a20;
+  }
+  canvas:active { cursor: grabbing; }
+  #drop-hint {
+    position: absolute; inset: 16px; border: 2px dashed var(--border); border-radius: 12px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    pointer-events: none; color: var(--muted); gap: 6px; text-align: center;
+  }
+  #drop-hint.drag { border-color: var(--accent); color: var(--text); background: rgba(74, 168, 255, 0.06); }
+  #drop-hint.hidden { display: none; }
+  #stats {
+    position: absolute; left: 12px; bottom: 12px; padding: 6px 10px;
+    background: rgba(18, 21, 28, 0.82); border: 1px solid var(--border);
+    border-radius: 6px; font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, monospace; pointer-events: none;
+  }
+  #error {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    padding: 8px 12px; background: rgba(70, 22, 26, 0.94); border: 1px solid var(--err);
+    color: #ffd5d5; border-radius: 6px; font-size: 12px; display: none; max-width: 85%;
+  }
+  input[type="file"] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>blood-gltf-viewer</h1>
+  <span class="badge">100% Pure Blood · WASM · 0 imports</span>
+  <div class="controls">
+    <label class="btn" for="file-input">Open .glb / .gltf+</label>
+    <input id="file-input" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp" />
+    <select id="res-select" title="Render resolution">
+      <option value="320x240">320×240</option>
+      <option value="480x360" selected>480×360</option>
+      <option value="640x480">640×480</option>
+      <option value="800x600">800×600</option>
+    </select>
+    <button id="play-btn" class="active">Pause</button>
+    <button id="mode-btn">PBR</button>
+    <button id="reset-btn">Reset Cam</button>
+  </div>
+</header>
+<main id="stage">
+  <canvas id="view" width="480" height="360"></canvas>
+  <div id="drop-hint">
+    <strong style="color:var(--text);font-size:14px">Drop a .glb (or .gltf + .bin + textures) here</strong>
+    <span>Drag to orbit · Scroll to zoom · Everything renders in pure Blood WASM</span>
+  </div>
+  <div id="error"></div>
+  <div id="stats">Loading WASM…</div>
+</main>
+<script src="viewer.js"></script>
+</body>
+</html>

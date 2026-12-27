@@ -1,0 +1,397 @@
+namespace gltf_render
+
+priv fn count_opaque_px(fb: Framebuffer) -> u64 {
+    let npix = fb.w.to_u64() * fb.h.to_u64()
+    let count: u64 = 0
+    for i in 0..npix {
+        if fb.pixels[i * 4 + 3] > 127 {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn make_test_scene(move prims: Vec<LoadedPrim>, move mats: Vec<LoadedMat>) -> LoadedScene {
+    let nodes: Vec<LoadedNode> = [
+        LoadedNode {
+            mesh: .Some(0),
+            skin: .None,
+            visible: true,
+            children: [],
+            translation: math.Vec3.ZERO,
+            rotation: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+            matrix: .None,
+        },
+    ]
+    let scene = LoadedScene {
+        roots: [0],
+        nodes,
+        meshes: [LoadedMesh { prims: move prims }],
+        skins: [],
+        anims: [],
+        materials: move mats,
+        textures: [],
+        images: [],
+        tex_atlas: [],
+        bounds_lo: math.Vec3.new(-1.0, -1.0, -1.0),
+        bounds_hi: math.Vec3.new(1.0, 1.0, 1.0),
+        has_bounds: true,
+        tri_count: 1,
+        tex_decoded: 0,
+        tex_skipped: 0,
+        anim_duration: 0.0,
+    }
+    compute_scene_bounds(mut scene)
+    scene
+}
+
+priv fn solid_mat(r: f32, g: f32, b: f32, a: f32, mode: gltf.AlphaMode, unlit: bool) -> LoadedMat {
+    LoadedMat {
+        base_color_factor: [r, g, b, a], base_color_tex: .None,
+        metallic_factor: 0.0, roughness_factor: 1.0, mr_tex: .None,
+        normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: mode, alpha_cutoff: 0.5,
+        double_sided: false, unlit,
+    }
+}
+
+priv fn push_bundle_entry(mut out: std.bytes.Bytes, path: str, data: [u8]) {
+    let pb = std.bytes.of_str(path)
+    out.push_u32_le(pb.len().to_u32())
+    out.push_bytes(pb.view_of())
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+test "framebuffer bounds, clear, and into_png" {
+    let bad0 = try { Framebuffer.new(0, 64)? }
+    assert bad0.is_err()
+    let bad_big = try { Framebuffer.new(4097, 64)? }
+    assert bad_big.is_err()
+    let fb = Framebuffer.new(16, 12)?
+    fb.clear([10, 20, 30, 255])
+    assert fb.pixels[0] == 10 && fb.pixels[1] == 20 && fb.pixels[2] == 30 && fb.pixels[3] == 255
+    assert fb.depth[0] == 1.0
+    let png = fb.into_png()?
+    assert png.len() > 30
+    assert png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+}
+
+test "z-buffer depth ordering and backface culling" {
+    let p_near = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(0),
+    }
+    let p_far = LoadedPrim {
+        positions: [[-0.5, -0.5, -1.0], [0.5, -0.5, -1.0], [0.5, 0.5, -1.0], [-0.5, 0.5, -1.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(1),
+    }
+    let scene = make_test_scene([p_near, p_far], [solid_mat(1.0, 0.0, 0.0, 1.0, .Opaque, true), solid_mat(0.0, 0.0, 1.0, 1.0, .Opaque, true)])
+    let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, cam, cfg, mut fb)
+    let center = (16 * 32 + 16) * 4
+    assert fb.pixels[center] > 200 && fb.pixels[center + 2] < 30 && fb.pixels[center + 3] == 255
+
+    let cam_back = Camera { eye: math.Vec3.new(0.0, 0.0, -3.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
+    let fb_back = Framebuffer.new(32, 32)?
+    render_scene(scene, cam_back, cfg, mut fb_back)
+    assert count_opaque_px(fb_back) == 0
+}
+
+test "negative scale flips winding per glTF 2.0" {
+    let prim = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2],
+        material: .Some(0),
+    }
+    let scene = make_test_scene([prim], [solid_mat(0.0, 1.0, 0.0, 1.0, .Opaque, true)])
+    scene.nodes[0].scale = math.Vec3.new(-1.0, 1.0, 1.0)
+    let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, cam, cfg, mut fb)
+    assert count_opaque_px(fb) > 20
+}
+
+test "near plane clipping straddling camera" {
+    let prim = LoadedPrim {
+        positions: [[-2.0, -2.0, 1.5], [2.0, -2.0, 1.5], [0.0, 2.0, -2.0]],
+        normals: [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2],
+        material: .Some(0),
+    }
+    let scene = make_test_scene([prim], [LoadedMat {
+        base_color_factor: [1.0, 0.5, 0.2, 1.0], base_color_tex: .None,
+        metallic_factor: 0.0, roughness_factor: 1.0, mr_tex: .None,
+        normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: .Opaque, alpha_cutoff: 0.5,
+        double_sided: true, unlit: true,
+    }])
+    let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 1.0), target: math.Vec3.new(0.0, 0.0, -1.0), up: math.Vec3.Y, yfov: 1.0, znear: 0.1, zfar: 100.0 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, cam, cfg, mut fb)
+    assert count_opaque_px(fb) > 50
+    assert fb.stats.drawn_tris >= 1
+}
+
+test "inactive scene roots and hidden parent subtree excluded" {
+    let quad = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(0),
+    }
+    let scene = LoadedScene {
+        roots: [0],
+        nodes: [
+            // Node 0: hidden parent
+            LoadedNode { mesh: .None, skin: .None, visible: false, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            // Node 1: visible child under hidden parent (must NOT render!)
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            // Node 2: detached inactive-scene node (must NOT render!)
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+        ],
+        meshes: [LoadedMesh { prims: [quad] }],
+        skins: [], anims: [],
+        materials: [solid_mat(1.0, 0.0, 0.0, 1.0, .Opaque, true)],
+        textures: [], images: [], tex_atlas: [],
+        bounds_lo: math.Vec3.ZERO, bounds_hi: math.Vec3.ZERO, has_bounds: false,
+        tri_count: 2, tex_decoded: 0, tex_skipped: 0, anim_duration: 0.0,
+    }
+    compute_scene_bounds(mut scene)
+    assert !scene.has_bounds
+    let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, cam, cfg, mut fb)
+    assert count_opaque_px(fb) == 0
+}
+
+test "skinning zero weight, OOB joint, and bounds ignoring mesh node transform" {
+    let joint_mats: [math.Mat4] = [math.Mat4.from_translation(math.Vec3.new(5.0, 0.0, 0.0))]
+    let id = compute_skin_matrix([99, 100, 0, 0], [1.0, 1.0, 0.0, 0.0], joint_mats)
+    assert id.transform_point3(math.Vec3.new(1.0, 2.0, 3.0)).distance(math.Vec3.new(1.0, 2.0, 3.0)) < 1.0e-5
+    let partial = compute_skin_matrix([0, 99, 0, 0], [0.5, 0.5, -1.0, 0.0], joint_mats)
+    assert partial.transform_point3(math.Vec3.ZERO).distance(math.Vec3.new(5.0, 0.0, 0.0)) < 1.0e-5
+
+    // Skinned node sits at x=100, joint sits at x=5 -> bounds must center near x=5, NOT x=100!
+    let tri = LoadedPrim {
+        positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [],
+        joints: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        indices: [0, 1, 2],
+        material: .None,
+    }
+    let scene = LoadedScene {
+        roots: [0, 1],
+        nodes: [
+            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [], translation: math.Vec3.new(100.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(5.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+        ],
+        meshes: [LoadedMesh { prims: [tri] }],
+        skins: [LoadedSkin { joints: [1], ibms: [math.Mat4.IDENTITY] }],
+        anims: [], materials: [], textures: [], images: [], tex_atlas: [],
+        bounds_lo: math.Vec3.ZERO, bounds_hi: math.Vec3.ZERO, has_bounds: false,
+        tri_count: 1, tex_decoded: 0, tex_skipped: 0, anim_duration: 0.0,
+    }
+    compute_scene_bounds(mut scene)
+    assert scene.has_bounds
+    assert (scene.bounds_lo.x - 5.0).abs() < 1.0e-4
+    assert (scene.bounds_hi.x - 6.0).abs() < 1.0e-4
+}
+
+test "triangulate strip and fan" {
+    let strip = triangulate_indices(.TriangleStrip, [0, 1, 2, 3], 4)
+    assert strip.len() == 6 && strip[0] == 0 && strip[1] == 1 && strip[2] == 2 && strip[3] == 2 && strip[4] == 1 && strip[5] == 3
+    let fan = triangulate_indices(.TriangleFan, [0, 1, 2, 3], 4)
+    assert fan.len() == 6 && fan[0] == 0 && fan[1] == 1 && fan[2] == 2 && fan[3] == 0 && fan[4] == 2 && fan[5] == 3
+}
+
+test "sample_rgba overflow, huge finite UVs, NaN, and wrap modes" {
+    assert !checked_rgba_fits(0xFFFFFFFFu32, 0xFFFFFFFFu32, 16)
+    assert !checked_rgba_fits(0x80000000u32, 0x80000000u32, 100)
+    assert checked_rgba_fits(2, 1, 8)
+    let tex = Tex2D { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 255] }
+    let near_rep = SamplerState { wrap_s: WRAP_REPEAT, wrap_t: WRAP_REPEAT, nearest: true }
+    let c0 = sample_rgba(tex, near_rep, 0.1, 0.5)
+    let c1 = sample_rgba(tex, near_rep, 1.6, 0.5)
+    assert c0[0] > 0.99 && c1[2] > 0.99
+    let lin = SamplerState { wrap_s: WRAP_CLAMP_TO_EDGE, wrap_t: WRAP_CLAMP_TO_EDGE, nearest: false }
+    let cm = sample_rgba(tex, lin, 0.5, 0.5)
+    assert cm[0] > 0.45 && cm[0] < 0.55 && cm[2] > 0.45 && cm[2] < 0.55
+    // Huge finite UVs & NaN must never trap or return NaN
+    let h1 = sample_rgba(tex, lin, 1.0e20, -1.0e20)
+    let h2 = sample_rgba(tex, SamplerState { wrap_s: WRAP_REPEAT, wrap_t: WRAP_REPEAT, nearest: false }, 1.0e38, std.f32.NAN)
+    assert std.f32.is_finite(h1[0]) && std.f32.is_finite(h2[0])
+    assert h1[2] > 0.99
+    // OOB TexSpan returns white without trapping
+    let bad = sample_rgba_span(tex.pixels.view_of(), TexSpan { offset: 0, w: 0xFFFFFFFFu32, h: 0xFFFFFFFFu32 }, lin, 0.5, 0.5)
+    assert bad[0] == 1.0
+}
+
+test "alpha mask and blend compositing in linear space" {
+    let p_bg = LoadedPrim {
+        positions: [[-0.8, -0.8, -0.5], [0.8, -0.8, -0.5], [0.8, 0.8, -0.5], [-0.8, 0.8, -0.5]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(0),
+    }
+    let p_fg = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(1),
+    }
+    let p_cut = LoadedPrim {
+        positions: [[-0.3, -0.3, 0.2], [0.3, -0.3, 0.2], [0.3, 0.3, 0.2], [-0.3, 0.3, 0.2]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(2),
+    }
+    let scene = make_test_scene([p_bg, p_fg, p_cut], [
+        solid_mat(0.0, 0.0, 1.0, 1.0, .Opaque, true),
+        solid_mat(1.0, 0.0, 0.0, 0.5, .Blend, true),
+        solid_mat(0.0, 1.0, 0.0, 0.2, .Mask, true),
+    ])
+    let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 255], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, cam, cfg, mut fb)
+    let center = (16 * 32 + 16) * 4
+    // Linear 0.5 blend of red/blue encodes to ~188 sRGB (brighter than gamma-space 127)
+    assert fb.pixels[center] > 170 && fb.pixels[center + 1] < 5 && fb.pixels[center + 2] > 170
+}
+
+test "KHR_texture_transform texCoord override and animation bounds" {
+    let tr = gltf.TextureTransform { offset: [0.0, 0.0], rotation: 0.0, scale: [1.0, 1.0], tex_coord: .Some(1) }
+    let ti = gltf.TextureInfo { index: 0, tex_coord: 0, transform: .Some(tr), extensions_json: .None, extras_json: .None }
+    let lr = convert_tex_ref(.Some(ti))
+    assert match lr { .Some(x) => x.tex_coord == 1, .None => false }
+
+    // Animation duration=0 and time<0 clamp cleanly without NaN
+    let scene = make_test_scene([LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2],
+        material: .None,
+    }], [])
+    scene.anims.push(LoadedAnim {
+        duration: 0.0,
+        channels: [LoadedAnimChannel {
+            target_node: 0, path: .Translation, interp: .Linear,
+            times: [0.0], vec3_vals: [[1.0, 2.0, 3.0]], quat_vals: [],
+        }],
+    })
+    let w = evaluate_world_matrices(scene, .Some(0), -5.0)
+    assert (w[0].w_axis.x - 1.0).abs() < 1.0e-5
+}
+
+test "pack_scene round-trip byte-exact, packed_bounds, and strict validation" {
+    let prim = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        material: .Some(0),
+    }
+    let mat = LoadedMat {
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        base_color_tex: .Some(LoadedTexRef { index: 0, tex_coord: 0, transform: .None, scale: 1.0 }),
+        metallic_factor: 0.2, roughness_factor: 0.6, mr_tex: .None,
+        normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: .Opaque, alpha_cutoff: 0.5,
+        double_sided: false, unlit: false,
+    }
+    let scene = make_test_scene([prim], [mat])
+    scene.tex_atlas = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]
+    scene.images = [.Some(TexSpan { offset: 0, w: 2, h: 2 })]
+    scene.textures = [LoadedTexture { image: 0, sampler: SamplerState.default() }]
+    scene.tex_decoded = 1
+    scene.tex_skipped = 3
+    let cam = default_camera(scene, 0.4, 0.2, 2.4, 0.785398)
+    let cfg = RenderConfig.default()
+    let fb1 = Framebuffer.new(48, 36)?
+    render_scene(scene, cam, cfg, mut fb1)
+    assert count_opaque_px(fb1) > 100
+    assert fb1.stats.tex_skipped == 3
+
+    let packed = pack_scene(move scene)
+    let (hb, _, _, _, td, ts, _) = packed_bounds(packed.view_of())?
+    assert hb && td == 1 && ts == 3
+    let fb2 = Framebuffer.new(48, 36)?
+    render_packed(packed.view_of(), cam, cfg, mut fb2)?
+    assert fb1.pixels.len() == fb2.pixels.len()
+    for i in 0..fb1.pixels.len() { assert fb1.pixels[i] == fb2.pixels[i] }
+
+    // Trailing byte must be rejected
+    let extra = packed.clone()
+    extra.push(0)
+    let r_trail = try { unpack_scene_meta(extra.view_of())? }
+    assert r_trail.is_err()
+
+    // Corrupt magic and truncated header rejected
+    let bad = std.bytes.Bytes.zeroed(16).into_vec()
+    let r1 = try { unpack_scene_meta(bad.view_of())? }
+    assert r1.is_err()
+    let short: Vec<u8> = [0x42, 0x53, 0x56, 0x4E, 1, 0, 0, 0]
+    let r2 = try { unpack_scene_meta(short.view_of())? }
+    assert r2.is_err()
+}
+
+test "in-memory glTF bundle subdirectory resolution and extensionsRequired check" {
+    // 3-vertex triangle with external bin inside `sub/model.gltf` -> `sub/tri.bin`
+    let bin = std.bytes.Bytes.new()
+    // positions: (0,0,0), (1,0,0), (0,1,0)
+    bin.push_u32_le(std.f32.to_bits(0.0)); bin.push_u32_le(std.f32.to_bits(0.0)); bin.push_u32_le(std.f32.to_bits(0.0))
+    bin.push_u32_le(std.f32.to_bits(1.0)); bin.push_u32_le(std.f32.to_bits(0.0)); bin.push_u32_le(std.f32.to_bits(0.0))
+    bin.push_u32_le(std.f32.to_bits(0.0)); bin.push_u32_le(std.f32.to_bits(1.0)); bin.push_u32_le(std.f32.to_bits(0.0))
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"tri.bin\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}"
+    let bundle = std.bytes.Bytes.new()
+    bundle.push_u32_le(2)
+    push_bundle_entry(mut bundle, "sub/model.gltf", std.bytes.of_str(json).view_of())
+    push_bundle_entry(mut bundle, "sub/tri.bin", bin.view_of())
+    let scene = load_gltf_bundle(bundle.view_of(), gltf.Limits.default())?
+    assert scene.tri_count == 1
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, default_camera(scene, 0.0, 0.0, 2.2, 0.785398), RenderConfig.default(), mut fb)
+    assert count_opaque_px(fb) > 10
+
+    // Unsupported required extension must fail loudly
+    let req_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"VENDOR_fake\"],\"extensionsRequired\":[\"VENDOR_fake\"]}"
+    let b2 = std.bytes.Bytes.new()
+    b2.push_u32_le(1)
+    push_bundle_entry(mut b2, "bad.gltf", std.bytes.of_str(req_json).view_of())
+    let r_req = try { load_gltf_bundle(b2.view_of(), gltf.Limits.default())? }
+    assert r_req.is_err()
+
+    // Cumulative atlas byte limit bomb check (2x2 RGBA = 16 bytes vs max_atlas_bytes = 8)
+    let atlas: Vec<u8> = []
+    let images: Vec<Option<TexSpan>> = []
+    let dec: u64 = 0
+    let sk: u64 = 0
+    let png = Framebuffer.new(2, 2)?.into_png()?
+    let r_lim = try { push_decoded_image(png.view_of(), 8, mut atlas, mut images, mut dec, mut sk)? }
+    assert r_lim.is_err()
+}

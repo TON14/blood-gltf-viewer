@@ -1,0 +1,21 @@
+Package {
+    name: "gltf-web-viewer"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "gltf_render" }
+        Dep { name: "gltf", source: .Git { url: "https://github.com/TON14/blood-gltf.git", tag: "v0.6.0" } }
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "viewer_pack_glb",
+            "viewer_pack_gltf_bundle",
+            "viewer_default_camera",
+            "viewer_render_packed",
+        ]
+        common: Link {
+            ld_flags: ["--export-memory"]
+        }
+    }
+}

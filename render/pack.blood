@@ -1,0 +1,642 @@
+namespace gltf_render
+
+// Compact binary scene packer (BSVN v1) enabling zero-global, zero-unsafe, zero-texture-copy
+// stateless WASM rendering: decode GLB/glTF+meshopt+images once into `scene_blob`, then borrow
+// `scene_blob` directly on every frame to sample RGBA8 textures in place.
+
+priv const PACK_MAGIC: u32 = 0x4E565342 // "BSVN"
+priv const PACK_VERSION: u32 = 1
+priv const MAX_PACK_ITEMS: u64 = 10000000
+
+priv fn put_f32(mut out: std.bytes.Bytes, x: f32) {
+    out.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn put_opt_u64(mut out: std.bytes.Bytes, opt: Option<u64>) {
+    match opt {
+        .Some(v) => { out.push_byte(1); out.push_u64_le(v) },
+        .None => { out.push_byte(0) },
+    }
+}
+
+priv fn put_tex_ref(mut out: std.bytes.Bytes, opt: Option<LoadedTexRef>) {
+    match opt {
+        .None => out.push_byte(0),
+        .Some(r) => {
+            out.push_byte(1)
+            out.push_u64_le(r.index)
+            out.push_u64_le(r.tex_coord)
+            put_f32(mut out, r.scale)
+            match r.transform {
+                .None => out.push_byte(0),
+                .Some(m) => {
+                    out.push_byte(1)
+                    for i in 0..9 { put_f32(mut out, m[i]) }
+                },
+            }
+        },
+    }
+}
+
+priv fn put_mat4(mut out: std.bytes.Bytes, m: math.Mat4) {
+    put_f32(mut out, m.x_axis.x); put_f32(mut out, m.x_axis.y); put_f32(mut out, m.x_axis.z); put_f32(mut out, m.x_axis.w)
+    put_f32(mut out, m.y_axis.x); put_f32(mut out, m.y_axis.y); put_f32(mut out, m.y_axis.z); put_f32(mut out, m.y_axis.w)
+    put_f32(mut out, m.z_axis.x); put_f32(mut out, m.z_axis.y); put_f32(mut out, m.z_axis.z); put_f32(mut out, m.z_axis.w)
+    put_f32(mut out, m.w_axis.x); put_f32(mut out, m.w_axis.y); put_f32(mut out, m.w_axis.z); put_f32(mut out, m.w_axis.w)
+}
+
+priv fn estimate_packed_size(scene: LoadedScene) -> u64 {
+    let total: u64 = 128 + scene.tex_atlas.len()
+    for mesh in scene.meshes {
+        for p in mesh.prims {
+            total = total + 80
+            total = total + p.positions.len() * 12 + p.normals.len() * 12 + p.tangents.len() * 16
+            total = total + p.uv0.len() * 8 + p.uv1.len() * 8 + p.colors.len() * 16
+            total = total + p.joints.len() * 8 + p.weights.len() * 16 + p.indices.len() * 4
+        }
+    }
+    total
+}
+
+pub fn pack_scene(move scene: LoadedScene) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(estimate_packed_size(scene))
+    out.push_u32_le(PACK_MAGIC)
+    out.push_u32_le(PACK_VERSION)
+    out.push_byte(if scene.has_bounds { 1 } else { 0 })
+    put_f32(mut out, scene.bounds_lo.x); put_f32(mut out, scene.bounds_lo.y); put_f32(mut out, scene.bounds_lo.z)
+    put_f32(mut out, scene.bounds_hi.x); put_f32(mut out, scene.bounds_hi.y); put_f32(mut out, scene.bounds_hi.z)
+    out.push_u64_le(scene.tri_count)
+    out.push_u64_le(scene.tex_decoded)
+    out.push_u64_le(scene.tex_skipped)
+    put_f32(mut out, scene.anim_duration)
+
+    out.push_u64_le(scene.roots.len())
+    for r in scene.roots { out.push_u64_le(r) }
+
+    out.push_u64_le(scene.nodes.len())
+    for n in scene.nodes {
+        put_opt_u64(mut out, n.mesh)
+        put_opt_u64(mut out, n.skin)
+        out.push_byte(if n.visible { 1 } else { 0 })
+        out.push_u64_le(n.children.len())
+        for c in n.children { out.push_u64_le(c) }
+        put_f32(mut out, n.translation.x); put_f32(mut out, n.translation.y); put_f32(mut out, n.translation.z)
+        put_f32(mut out, n.rotation.x); put_f32(mut out, n.rotation.y); put_f32(mut out, n.rotation.z); put_f32(mut out, n.rotation.w)
+        put_f32(mut out, n.scale.x); put_f32(mut out, n.scale.y); put_f32(mut out, n.scale.z)
+        match n.matrix {
+            .None => out.push_byte(0),
+            .Some(m) => { out.push_byte(1); put_mat4(mut out, m) },
+        }
+    }
+
+    out.push_u64_le(scene.meshes.len())
+    for mesh in scene.meshes {
+        out.push_u64_le(mesh.prims.len())
+        for p in mesh.prims {
+            put_opt_u64(mut out, p.material)
+            out.push_u64_le(p.positions.len())
+            for v in p.positions { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]) }
+            out.push_u64_le(p.normals.len())
+            for v in p.normals { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]) }
+            out.push_u64_le(p.tangents.len())
+            for v in p.tangents { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]); put_f32(mut out, v[3]) }
+            out.push_u64_le(p.uv0.len())
+            for v in p.uv0 { put_f32(mut out, v[0]); put_f32(mut out, v[1]) }
+            out.push_u64_le(p.uv1.len())
+            for v in p.uv1 { put_f32(mut out, v[0]); put_f32(mut out, v[1]) }
+            out.push_u64_le(p.colors.len())
+            for v in p.colors { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]); put_f32(mut out, v[3]) }
+            out.push_u64_le(p.joints.len())
+            for j in p.joints { out.push_u16_le(j[0]); out.push_u16_le(j[1]); out.push_u16_le(j[2]); out.push_u16_le(j[3]) }
+            out.push_u64_le(p.weights.len())
+            for v in p.weights { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]); put_f32(mut out, v[3]) }
+            out.push_u64_le(p.indices.len())
+            for idx in p.indices { out.push_u32_le(idx) }
+        }
+    }
+
+    out.push_u64_le(scene.skins.len())
+    for sk in scene.skins {
+        out.push_u64_le(sk.joints.len())
+        for j in sk.joints { out.push_u64_le(j) }
+        out.push_u64_le(sk.ibms.len())
+        for m in sk.ibms { put_mat4(mut out, m) }
+    }
+
+    out.push_u64_le(scene.anims.len())
+    for a in scene.anims {
+        put_f32(mut out, a.duration)
+        out.push_u64_le(a.channels.len())
+        for ch in a.channels {
+            out.push_u64_le(ch.target_node)
+            let pk: u8 = match ch.path { .Translation => 0, .Rotation => 1, .Scale => 2, _ => 3 }
+            let ik: u8 = match ch.interp { .Linear => 0, .Step => 1, .CubicSpline => 2 }
+            out.push_byte(pk)
+            out.push_byte(ik)
+            out.push_u64_le(ch.times.len())
+            for t in ch.times { put_f32(mut out, t) }
+            out.push_u64_le(ch.vec3_vals.len())
+            for v in ch.vec3_vals { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]) }
+            out.push_u64_le(ch.quat_vals.len())
+            for v in ch.quat_vals { put_f32(mut out, v[0]); put_f32(mut out, v[1]); put_f32(mut out, v[2]); put_f32(mut out, v[3]) }
+        }
+    }
+
+    out.push_u64_le(scene.materials.len())
+    for mat in scene.materials {
+        for i in 0..4 { put_f32(mut out, mat.base_color_factor[i]) }
+        put_tex_ref(mut out, mat.base_color_tex)
+        put_f32(mut out, mat.metallic_factor)
+        put_f32(mut out, mat.roughness_factor)
+        put_tex_ref(mut out, mat.mr_tex)
+        put_tex_ref(mut out, mat.normal_tex)
+        put_tex_ref(mut out, mat.occlusion_tex)
+        put_tex_ref(mut out, mat.emissive_tex)
+        for i in 0..3 { put_f32(mut out, mat.emissive_factor[i]) }
+        let am: u8 = match mat.alpha_mode { .Opaque => 0, .Mask => 1, .Blend => 2 }
+        out.push_byte(am)
+        put_f32(mut out, mat.alpha_cutoff)
+        out.push_byte(if mat.double_sided { 1 } else { 0 })
+        out.push_byte(if mat.unlit { 1 } else { 0 })
+    }
+
+    out.push_u64_le(scene.textures.len())
+    for tex in scene.textures {
+        out.push_u64_le(tex.image)
+        out.push_u64_le(tex.sampler.wrap_s)
+        out.push_u64_le(tex.sampler.wrap_t)
+        out.push_byte(if tex.sampler.nearest { 1 } else { 0 })
+    }
+
+    out.push_u64_le(scene.images.len())
+    for img in scene.images {
+        match img {
+            .None => out.push_byte(0),
+            .Some(sp) => {
+                out.push_byte(1)
+                out.push_u64_le(sp.offset)
+                out.push_u32_le(sp.w)
+                out.push_u32_le(sp.h)
+            },
+        }
+    }
+
+    out.push_u64_le(scene.tex_atlas.len())
+    out.push_bytes(scene.tex_atlas.view_of())
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct PackReader {
+    pos: u64
+}
+
+priv fn rd_need(r: PackReader, b: [u8], n: u64) fails { Error } {
+    if r.pos > b.len() || n > b.len() - r.pos {
+        fail Error.new("packed scene truncated")
+    }
+}
+
+priv fn rd_u8(mut r: PackReader, b: [u8]) -> u8 fails { Error } {
+    rd_need(r, b, 1)?
+    let v = b[r.pos]
+    r.pos = r.pos + 1
+    v
+}
+
+priv fn rd_bool(mut r: PackReader, b: [u8]) -> bool fails { Error } {
+    let v = rd_u8(mut r, b)?
+    if v > 1 { fail Error.new("invalid boolean tag in packed scene") }
+    v == 1
+}
+
+priv fn rd_u16(mut r: PackReader, b: [u8]) -> u16 fails { Error } {
+    rd_need(r, b, 2)?
+    let v = std.bytes.load_u16_le(b, r.pos)
+    r.pos = r.pos + 2
+    v
+}
+
+priv fn rd_u32(mut r: PackReader, b: [u8]) -> u32 fails { Error } {
+    rd_need(r, b, 4)?
+    let v = std.bytes.load_u32_le(b, r.pos)
+    r.pos = r.pos + 4
+    v
+}
+
+priv fn rd_u64(mut r: PackReader, b: [u8]) -> u64 fails { Error } {
+    rd_need(r, b, 8)?
+    let lo = std.bytes.load_u32_le(b, r.pos).to_u64()
+    let hi = std.bytes.load_u32_le(b, r.pos + 4).to_u64()
+    r.pos = r.pos + 8
+    lo | (hi << 32)
+}
+
+priv fn rd_f32(mut r: PackReader, b: [u8]) -> f32 fails { Error } {
+    std.f32.from_bits(rd_u32(mut r, b)?)
+}
+
+priv fn rd_opt_u64(mut r: PackReader, b: [u8]) -> Option<u64> fails { Error } {
+    if !rd_bool(mut r, b)? { .None } else { .Some(rd_u64(mut r, b)?) }
+}
+
+priv fn rd_count(mut r: PackReader, b: [u8], elem_bytes: u64) -> u64 fails { Error } {
+    let n = rd_u64(mut r, b)?
+    if n > MAX_PACK_ITEMS {
+        fail Error.new("packed scene item count exceeds limit")
+    }
+    let rem = b.len() - r.pos
+    if elem_bytes > 0 && n > rem / elem_bytes {
+        fail Error.new("packed scene count exceeds remaining bytes")
+    }
+    n
+}
+
+priv fn rd_mat4(mut r: PackReader, b: [u8]) -> math.Mat4 fails { Error } {
+    let x0 = rd_f32(mut r, b)?; let x1 = rd_f32(mut r, b)?; let x2 = rd_f32(mut r, b)?; let x3 = rd_f32(mut r, b)?
+    let y0 = rd_f32(mut r, b)?; let y1 = rd_f32(mut r, b)?; let y2 = rd_f32(mut r, b)?; let y3 = rd_f32(mut r, b)?
+    let z0 = rd_f32(mut r, b)?; let z1 = rd_f32(mut r, b)?; let z2 = rd_f32(mut r, b)?; let z3 = rd_f32(mut r, b)?
+    let w0 = rd_f32(mut r, b)?; let w1 = rd_f32(mut r, b)?; let w2 = rd_f32(mut r, b)?; let w3 = rd_f32(mut r, b)?
+    math.Mat4.from_cols(
+        math.Vec4.new(x0, x1, x2, x3),
+        math.Vec4.new(y0, y1, y2, y3),
+        math.Vec4.new(z0, z1, z2, z3),
+        math.Vec4.new(w0, w1, w2, w3),
+    )
+}
+
+priv fn rd_tex_ref(mut r: PackReader, b: [u8]) -> Option<LoadedTexRef> fails { Error } {
+    if !rd_bool(mut r, b)? { return .None }
+    let index = rd_u64(mut r, b)?
+    let tex_coord = rd_u64(mut r, b)?
+    let scale = rd_f32(mut r, b)?
+    let transform: Option<[f32; 9]> = if !rd_bool(mut r, b)? {
+        .None
+    } else {
+        .Some([
+            rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?,
+            rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?,
+            rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?,
+        ])
+    }
+    .Some(LoadedTexRef { index, tex_coord, transform, scale })
+}
+
+/// Unpacks scene geometry/metadata WITHOUT copying the raw RGBA8 texture atlas.
+/// Returns `(scene, atlas_offset, atlas_len)`. Strictly validates counts, tags,
+/// trailing bytes, and every `TexSpan` against `atlas_len`.
+pub fn unpack_scene_meta(b: [u8]) -> (LoadedScene, u64, u64) fails { Error } {
+    let r = PackReader { pos: 0 }
+    if rd_u32(mut r, b)? != PACK_MAGIC { fail Error.new("invalid packed scene magic") }
+    if rd_u32(mut r, b)? != PACK_VERSION { fail Error.new("unsupported packed scene version") }
+    let has_bounds = rd_bool(mut r, b)?
+    let blo = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+    let bhi = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+    let tri_count = rd_u64(mut r, b)?
+    let tex_decoded = rd_u64(mut r, b)?
+    let tex_skipped = rd_u64(mut r, b)?
+    let anim_duration = rd_f32(mut r, b)?
+
+    let nr = rd_count(mut r, b, 8)?
+    let roots: Vec<u64> = Vec.with_capacity<u64>(nr)
+    for _ in 0..nr { roots.push(rd_u64(mut r, b)?) }
+
+    // Node minimum: mesh(1)+skin(1)+vis(1)+children_len(8)+t(12)+r(16)+s(12)+mat_tag(1) = 52 B
+    let nn = rd_count(mut r, b, 52)?
+    let nodes: Vec<LoadedNode> = Vec.with_capacity<LoadedNode>(nn)
+    for _ in 0..nn {
+        let mesh = rd_opt_u64(mut r, b)?
+        let skin = rd_opt_u64(mut r, b)?
+        let visible = rd_bool(mut r, b)?
+        let nc = rd_count(mut r, b, 8)?
+        let children: Vec<u64> = Vec.with_capacity<u64>(nc)
+        for _ in 0..nc { children.push(rd_u64(mut r, b)?) }
+        let translation = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let rotation = math.Quat.from_xyzw(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let scale = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let matrix: Option<math.Mat4> = if !rd_bool(mut r, b)? { .None } else { .Some(rd_mat4(mut r, b)?) }
+        nodes.push(LoadedNode { mesh, skin, visible, children: move children, translation, rotation, scale, matrix })
+    }
+
+    let nm = rd_count(mut r, b, 8)?
+    let meshes: Vec<LoadedMesh> = Vec.with_capacity<LoadedMesh>(nm)
+    for _ in 0..nm {
+        // Primitive minimum: mat_tag(1) + 9*u64 counts(72) = 73 B
+        let np = rd_count(mut r, b, 73)?
+        let prims: Vec<LoadedPrim> = Vec.with_capacity<LoadedPrim>(np)
+        for _ in 0..np {
+            let material = rd_opt_u64(mut r, b)?
+            let npos = rd_count(mut r, b, 12)?
+            let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(npos)
+            for _ in 0..npos { positions.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nnorm = rd_count(mut r, b, 12)?
+            let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nnorm)
+            for _ in 0..nnorm { normals.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let ntan = rd_count(mut r, b, 16)?
+            let tangents: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(ntan)
+            for _ in 0..ntan { tangents.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nuv0 = rd_count(mut r, b, 8)?
+            let uv0: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(nuv0)
+            for _ in 0..nuv0 { uv0.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nuv1 = rd_count(mut r, b, 8)?
+            let uv1: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(nuv1)
+            for _ in 0..nuv1 { uv1.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let ncol = rd_count(mut r, b, 16)?
+            let colors: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(ncol)
+            for _ in 0..ncol { colors.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let njnt = rd_count(mut r, b, 8)?
+            let joints: Vec<[u16; 4]> = Vec.with_capacity<[u16; 4]>(njnt)
+            for _ in 0..njnt { joints.push([rd_u16(mut r, b)?, rd_u16(mut r, b)?, rd_u16(mut r, b)?, rd_u16(mut r, b)?]) }
+            let nwgt = rd_count(mut r, b, 16)?
+            let weights: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(nwgt)
+            for _ in 0..nwgt { weights.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nidx = rd_count(mut r, b, 4)?
+            let indices: Vec<u32> = Vec.with_capacity<u32>(nidx)
+            for _ in 0..nidx { indices.push(rd_u32(mut r, b)?) }
+            prims.push(LoadedPrim {
+                positions: move positions,
+                normals: move normals,
+                tangents: move tangents,
+                uv0: move uv0,
+                uv1: move uv1,
+                colors: move colors,
+                joints: move joints,
+                weights: move weights,
+                indices: move indices,
+                material,
+            })
+        }
+        meshes.push(LoadedMesh { prims: move prims })
+    }
+
+    let nsk = rd_count(mut r, b, 16)?
+    let skins: Vec<LoadedSkin> = Vec.with_capacity<LoadedSkin>(nsk)
+    for _ in 0..nsk {
+        let nj = rd_count(mut r, b, 8)?
+        let joints: Vec<u64> = Vec.with_capacity<u64>(nj)
+        for _ in 0..nj { joints.push(rd_u64(mut r, b)?) }
+        let ni = rd_count(mut r, b, 64)?
+        let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(ni)
+        for _ in 0..ni { ibms.push(rd_mat4(mut r, b)?) }
+        skins.push(LoadedSkin { joints: move joints, ibms: move ibms })
+    }
+
+    let na = rd_count(mut r, b, 12)?
+    let anims: Vec<LoadedAnim> = Vec.with_capacity<LoadedAnim>(na)
+    for _ in 0..na {
+        let dur = rd_f32(mut r, b)?
+        // Channel minimum: node(8)+pk(1)+ik(1)+3*u64 counts(24) = 34 B
+        let nch = rd_count(mut r, b, 34)?
+        let channels: Vec<LoadedAnimChannel> = Vec.with_capacity<LoadedAnimChannel>(nch)
+        for _ in 0..nch {
+            let target_node = rd_u64(mut r, b)?
+            let pk = rd_u8(mut r, b)?
+            let ik = rd_u8(mut r, b)?
+            let path = match pk {
+                0 => gltf.AnimationPath.Translation,
+                1 => gltf.AnimationPath.Rotation,
+                2 => gltf.AnimationPath.Scale,
+                3 => gltf.AnimationPath.Weights,
+                _ => fail Error.new("invalid animation path tag in packed scene"),
+            }
+            let interp = match ik {
+                0 => gltf.AnimationInterpolation.Linear,
+                1 => gltf.AnimationInterpolation.Step,
+                2 => gltf.AnimationInterpolation.CubicSpline,
+                _ => fail Error.new("invalid animation interpolation tag in packed scene"),
+            }
+            let nt = rd_count(mut r, b, 4)?
+            let times: Vec<f32> = Vec.with_capacity<f32>(nt)
+            for _ in 0..nt { times.push(rd_f32(mut r, b)?) }
+            let nv3 = rd_count(mut r, b, 12)?
+            let vec3_vals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nv3)
+            for _ in 0..nv3 { vec3_vals.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nq = rd_count(mut r, b, 16)?
+            let quat_vals: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(nq)
+            for _ in 0..nq { quat_vals.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            channels.push(LoadedAnimChannel { target_node, path, interp, times: move times, vec3_vals: move vec3_vals, quat_vals: move quat_vals })
+        }
+        anims.push(LoadedAnim { duration: dur, channels: move channels })
+    }
+
+    // Material minimum: bcf(16)+bct(1)+mf(4)+rf(4)+4*tex(4)+ef(12)+am(1)+cutoff(4)+ds(1)+unlit(1) = 48 B
+    let nmat = rd_count(mut r, b, 48)?
+    let materials: Vec<LoadedMat> = Vec.with_capacity<LoadedMat>(nmat)
+    for _ in 0..nmat {
+        let bcf: [f32; 4] = [rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]
+        let bct = rd_tex_ref(mut r, b)?
+        let mf = rd_f32(mut r, b)?
+        let rf = rd_f32(mut r, b)?
+        let mrt = rd_tex_ref(mut r, b)?
+        let nt_ = rd_tex_ref(mut r, b)?
+        let ot = rd_tex_ref(mut r, b)?
+        let et = rd_tex_ref(mut r, b)?
+        let ef: [f32; 3] = [rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]
+        let am_b = rd_u8(mut r, b)?
+        let alpha_mode = match am_b {
+            0 => gltf.AlphaMode.Opaque,
+            1 => gltf.AlphaMode.Mask,
+            2 => gltf.AlphaMode.Blend,
+            _ => fail Error.new("invalid alphaMode tag in packed scene"),
+        }
+        let alpha_cutoff = rd_f32(mut r, b)?
+        let double_sided = rd_bool(mut r, b)?
+        let unlit = rd_bool(mut r, b)?
+        materials.push(LoadedMat {
+            base_color_factor: bcf,
+            base_color_tex: bct,
+            metallic_factor: mf,
+            roughness_factor: rf,
+            mr_tex: mrt,
+            normal_tex: nt_,
+            occlusion_tex: ot,
+            emissive_tex: et,
+            emissive_factor: ef,
+            alpha_mode,
+            alpha_cutoff,
+            double_sided,
+            unlit,
+        })
+    }
+
+    let ntex = rd_count(mut r, b, 25)?
+    let textures: Vec<LoadedTexture> = Vec.with_capacity<LoadedTexture>(ntex)
+    for _ in 0..ntex {
+        let img = rd_u64(mut r, b)?
+        let ws = rd_u64(mut r, b)?
+        let wt = rd_u64(mut r, b)?
+        let nr_ = rd_bool(mut r, b)?
+        textures.push(LoadedTexture { image: img, sampler: SamplerState { wrap_s: ws, wrap_t: wt, nearest: nr_ } })
+    }
+
+    let nimg = rd_count(mut r, b, 1)?
+    let images: Vec<Option<TexSpan>> = Vec.with_capacity<Option<TexSpan>>(nimg)
+    for _ in 0..nimg {
+        if !rd_bool(mut r, b)? {
+            images.push(Option<TexSpan>.None)
+        } else {
+            let offset = rd_u64(mut r, b)?
+            let w = rd_u32(mut r, b)?
+            let h = rd_u32(mut r, b)?
+            images.push(Option<TexSpan>.Some(TexSpan { offset, w, h }))
+        }
+    }
+
+    let atlas_len = rd_u64(mut r, b)?
+    let atlas_off = r.pos
+    rd_need(r, b, atlas_len)?
+    if atlas_off + atlas_len != b.len() {
+        fail Error.new("trailing bytes after packed scene atlas")
+    }
+    // Validate every TexSpan against atlas_len without risking u64 multiplication overflow
+    for img in images {
+        match img {
+            .Some(sp) => {
+                if sp.offset > atlas_len || !checked_rgba_fits(sp.w, sp.h, atlas_len - sp.offset) {
+                    fail Error.new("packed scene TexSpan exceeds atlas bounds")
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let scene = LoadedScene {
+        roots: move roots,
+        nodes: move nodes,
+        meshes: move meshes,
+        skins: move skins,
+        anims: move anims,
+        materials: move materials,
+        textures: move textures,
+        images: move images,
+        tex_atlas: [],
+        bounds_lo: blo,
+        bounds_hi: bhi,
+        has_bounds,
+        tri_count,
+        tex_decoded,
+        tex_skipped,
+        anim_duration,
+    }
+    (move scene, atlas_off, atlas_len)
+}
+
+pub fn render_packed(packed: [u8], cam: Camera, config: RenderConfig, mut fb: Framebuffer) fails { Error } {
+    let (scene, atlas_off, atlas_len) = unpack_scene_meta(packed)?
+    let atlas = packed[atlas_off..(atlas_off + atlas_len)]
+    render_scene_with_atlas(scene, atlas, cam, config, mut fb)
+}
+
+/// Reads only the fixed-size BSVN header (`>= 61` bytes) without unpacking geometry.
+/// Returns `(has_bounds, blo, bhi, tri_count, tex_decoded, tex_skipped, anim_duration)`.
+pub fn packed_bounds(packed: [u8]) -> (bool, math.Vec3, math.Vec3, u64, u64, u64, f32) fails { Error } {
+    let r = PackReader { pos: 0 }
+    if rd_u32(mut r, packed)? != PACK_MAGIC { fail Error.new("invalid packed scene magic") }
+    if rd_u32(mut r, packed)? != PACK_VERSION { fail Error.new("unsupported packed scene version") }
+    let has_bounds = rd_bool(mut r, packed)?
+    let blo = math.Vec3.new(rd_f32(mut r, packed)?, rd_f32(mut r, packed)?, rd_f32(mut r, packed)?)
+    let bhi = math.Vec3.new(rd_f32(mut r, packed)?, rd_f32(mut r, packed)?, rd_f32(mut r, packed)?)
+    let tri_count = rd_u64(mut r, packed)?
+    let tex_decoded = rd_u64(mut r, packed)?
+    let tex_skipped = rd_u64(mut r, packed)?
+    let anim_duration = rd_f32(mut r, packed)?
+    (has_bounds, blo, bhi, tri_count, tex_decoded, tex_skipped, anim_duration)
+}
+
+priv fn parent_prefix(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = .Some(i) }
+    }
+    match last {
+        .Some(pos) => path[0..pos].clone(),
+        .None => "",
+    }
+}
+
+/// Parses an in-memory multi-file bundle: `[count: u32, (path_len: u32, path_utf8, data_len: u32, data)...]`
+/// where entry 0 is the root `.gltf` JSON document and subsequent entries are files resolved relative
+/// to entry 0's parent directory.
+layer BundleLoader(bundle: [u8], base_count: u64, base_dir: str): gltf.ResourceLoader {
+    fn load(uri: str) -> Vec<u8> fails { gltf.Error } {
+        let safe = gltf.sanitize_relative_uri(uri)?
+        let target = if base_dir.len() > 0 { "${base_dir}/${safe}" } else { safe.clone() }
+        let target_norm = gltf.sanitize_relative_uri(target)?
+        let r = PackReader { pos: 4 }
+        for i in 0..base_count {
+            let plen = try { rd_u32(mut r, bundle)?.to_u64() } catch { _ => fail gltf.Error.new(.ResourceNotFound, "bad bundle path len", 0) }
+            if r.pos > bundle.len() || plen > bundle.len() - r.pos {
+                fail gltf.Error.new(.ResourceNotFound, "truncated bundle path", 0)
+            }
+            let p_bytes = bundle[r.pos..(r.pos + plen)]
+            r.pos = r.pos + plen
+            let dlen = try { rd_u32(mut r, bundle)?.to_u64() } catch { _ => fail gltf.Error.new(.ResourceNotFound, "bad bundle data len", 0) }
+            if r.pos > bundle.len() || dlen > bundle.len() - r.pos {
+                fail gltf.Error.new(.ResourceNotFound, "truncated bundle data", 0)
+            }
+            let data = bundle[r.pos..(r.pos + dlen)]
+            r.pos = r.pos + dlen
+            if i > 0 {
+                let name_res = try { std.text.from_utf8_slice(p_bytes)? }
+                match name_res {
+                    .Ok(name) => {
+                        let norm_res = try { gltf.sanitize_relative_uri(name)? }
+                        match norm_res {
+                            .Ok(norm) => {
+                                if norm == target_norm {
+                                    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+                                    out.push_bytes(data)
+                                    return out
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        fail gltf.Error.new(.ResourceNotFound, "missing file in bundle: ${target_norm}", 0)
+    }
+}
+
+pub fn load_gltf_bundle_with_atlas_limit(bundle: [u8], limits: gltf.Limits, max_atlas_bytes: u64) -> LoadedScene fails { Error } {
+    let r = PackReader { pos: 0 }
+    let count = rd_u32(mut r, bundle)?.to_u64()
+    if count == 0 { fail Error.new("empty glTF bundle") }
+    // Validate full bundle framing up front so trailing garbage or bad entry lengths fail loudly
+    let vr = PackReader { pos: 4 }
+    let root_path: str = ""
+    let root_json_off: u64 = 0
+    let root_json_len: u64 = 0
+    for i in 0..count {
+        let plen = rd_u32(mut vr, bundle)?.to_u64()
+        rd_need(vr, bundle, plen)?
+        let p_bytes = bundle[vr.pos..(vr.pos + plen)]
+        vr.pos = vr.pos + plen
+        let dlen = rd_u32(mut vr, bundle)?.to_u64()
+        rd_need(vr, bundle, dlen)?
+        if i == 0 {
+            root_path = try {
+                std.text.from_utf8_slice(p_bytes)?
+            } catch {
+                e => fail Error.new("invalid UTF-8 in bundle root path: ${e}")
+            }
+            root_json_off = vr.pos
+            root_json_len = dlen
+        }
+        vr.pos = vr.pos + dlen
+    }
+    if vr.pos != bundle.len() {
+        fail Error.new("trailing bytes in glTF bundle")
+    }
+    let base_dir = parent_prefix(root_path)
+    let json_bytes = bundle[root_json_off..(root_json_off + root_json_len)]
+    provide { BundleLoader(bundle, count, base_dir) } {
+        load_gltf_with_atlas_limit(json_bytes, [], limits, max_atlas_bytes)?
+    }
+}
+
+pub fn load_gltf_bundle(bundle: [u8], limits: gltf.Limits) -> LoadedScene fails { Error } {
+    load_gltf_bundle_with_atlas_limit(bundle, limits, DEFAULT_MAX_ATLAS_BYTES)?
+}

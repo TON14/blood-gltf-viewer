@@ -1,0 +1,142 @@
+namespace gltf_render
+
+priv fn node_local_mat(node: LoadedNode, trs_override: bool, t: math.Vec3, r: math.Quat, s: math.Vec3) -> math.Mat4 {
+    if !trs_override {
+        match node.matrix {
+            .Some(m) => return m,
+            .None => {},
+        }
+    }
+    math.Mat4.from_scale_rotation_translation(s, r.normalize_or_identity(), t)
+}
+
+/// Evaluates world matrices and effective visibility for nodes reachable from `scene.roots`.
+/// Nodes in inactive scenes or detached from `scene.roots` stay `visible = false`, and
+/// `KHR_node_visibility` (`node.visible == false`) propagates to the entire subtree.
+pub fn evaluate_world_matrices_and_vis(scene: LoadedScene, anim_index: Option<u64>, time_sec: f32) -> (Vec<math.Mat4>, Vec<bool>) {
+    let n = scene.nodes.len()
+    let t_arr: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    let r_arr: Vec<math.Quat> = Vec.with_capacity<math.Quat>(n)
+    let s_arr: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    let overridden: Vec<bool> = Vec.filled<bool>(n, false)
+    for node in scene.nodes {
+        t_arr.push(node.translation)
+        r_arr.push(node.rotation)
+        s_arr.push(node.scale)
+    }
+
+    match anim_index {
+        .Some(ai) => {
+            if ai < scene.anims.len() {
+                let anim = scene.anims[ai]
+                let t = if anim.duration > 0.0 && std.f32.is_finite(time_sec) {
+                    if time_sec > anim.duration {
+                        std.f32.rem_euclid(time_sec, anim.duration)
+                    } else if time_sec < 0.0 {
+                        0.0
+                    } else {
+                        time_sec
+                    }
+                } else {
+                    0.0
+                }
+                for ch in anim.channels {
+                    let ni = ch.target_node
+                    if ni >= n { continue }
+                    match ch.path {
+                        .Translation => {
+                            let res = try { gltf.sample_vec3(ch.times.view_of(), ch.vec3_vals.view_of(), ch.interp, t)? }
+                            match res {
+                                .Ok(v) => {
+                                    t_arr[ni] = math.Vec3.new(v[0], v[1], v[2])
+                                    overridden[ni] = true
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        .Scale => {
+                            let res = try { gltf.sample_vec3(ch.times.view_of(), ch.vec3_vals.view_of(), ch.interp, t)? }
+                            match res {
+                                .Ok(v) => {
+                                    s_arr[ni] = math.Vec3.new(v[0], v[1], v[2])
+                                    overridden[ni] = true
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        .Rotation => {
+                            let res = try { gltf.sample_quat(ch.times.view_of(), ch.quat_vals.view_of(), ch.interp, t)? }
+                            match res {
+                                .Ok(q) => {
+                                    r_arr[ni] = math.Quat.from_xyzw(q[0], q[1], q[2], q[3])
+                                    overridden[ni] = true
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let worlds: Vec<math.Mat4> = Vec.filled<math.Mat4>(n, math.Mat4.IDENTITY)
+    let visible: Vec<bool> = Vec.filled<bool>(n, false)
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack_idx: Vec<u64> = []
+    let stack_par: Vec<math.Mat4> = []
+    let stack_vis: Vec<bool> = []
+    for root in scene.roots {
+        if root < n {
+            stack_idx.push(root)
+            stack_par.push(math.Mat4.IDENTITY)
+            stack_vis.push(true)
+        }
+    }
+    while stack_idx.len() > 0 {
+        let last = stack_idx.len() - 1
+        let ni = stack_idx[last]
+        let par = stack_par[last]
+        let par_vis = stack_vis[last]
+        stack_idx.truncate(last)
+        stack_par.truncate(last)
+        stack_vis.truncate(last)
+        if visited[ni] { continue }
+        visited[ni] = true
+        let local = node_local_mat(scene.nodes[ni], overridden[ni], t_arr[ni], r_arr[ni], s_arr[ni])
+        let wm = par.mul(local)
+        let eff_vis = par_vis && scene.nodes[ni].visible
+        worlds[ni] = wm
+        visible[ni] = eff_vis
+        // Still traverse children to compute valid joint world matrices for skins whose
+        // joint nodes reside under a hidden parent, while propagating eff_vis = false.
+        for c in scene.nodes[ni].children {
+            if c < n && !visited[c] {
+                stack_idx.push(c)
+                stack_par.push(wm)
+                stack_vis.push(eff_vis)
+            }
+        }
+    }
+    (worlds, visible)
+}
+
+pub fn evaluate_world_matrices(scene: LoadedScene, anim_index: Option<u64>, time_sec: f32) -> Vec<math.Mat4> {
+    let (worlds, _) = evaluate_world_matrices_and_vis(scene, anim_index, time_sec)
+    worlds
+}
+
+pub fn evaluate_joint_matrices(scene: LoadedScene, worlds: [math.Mat4], skin_index: u64) -> Vec<math.Mat4> {
+    if skin_index >= scene.skins.len() { return [] }
+    let sk = scene.skins[skin_index]
+    let out: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(sk.joints.len())
+    for j in 0..sk.joints.len() {
+        let jn = sk.joints[j]
+        let wm = if jn < worlds.len() { worlds[jn] } else { math.Mat4.IDENTITY }
+        let ibm = if j < sk.ibms.len() { sk.ibms[j] } else { math.Mat4.IDENTITY }
+        out.push(wm.mul(ibm))
+    }
+    out
+}

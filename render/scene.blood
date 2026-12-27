@@ -1,0 +1,792 @@
+namespace gltf_render
+
+priv const SUPPORTED_EXTENSIONS: [str; 7] = [
+    "KHR_texture_transform",
+    "KHR_node_visibility",
+    "KHR_mesh_quantization",
+    "KHR_materials_unlit",
+    "KHR_materials_emissive_strength",
+    "KHR_meshopt_compression",
+    "EXT_meshopt_compression",
+]
+
+@derive(Copy)
+pub struct LoadedTexRef {
+    pub index: u64
+    pub tex_coord: u64
+    pub transform: Option<[f32; 9]>
+    pub scale: f32
+}
+
+pub struct LoadedMat {
+    pub base_color_factor: [f32; 4]
+    pub base_color_tex: Option<LoadedTexRef>
+    pub metallic_factor: f32
+    pub roughness_factor: f32
+    pub mr_tex: Option<LoadedTexRef>
+    pub normal_tex: Option<LoadedTexRef>
+    pub occlusion_tex: Option<LoadedTexRef>
+    pub emissive_tex: Option<LoadedTexRef>
+    pub emissive_factor: [f32; 3]
+    pub alpha_mode: gltf.AlphaMode
+    pub alpha_cutoff: f32
+    pub double_sided: bool
+    pub unlit: bool
+}
+
+@derive(Copy)
+pub struct LoadedTexture {
+    pub image: u64
+    pub sampler: SamplerState
+}
+
+pub struct LoadedPrim {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub tangents: Vec<[f32; 4]>
+    pub uv0: Vec<[f32; 2]>
+    pub uv1: Vec<[f32; 2]>
+    pub colors: Vec<[f32; 4]>
+    pub joints: Vec<[u16; 4]>
+    pub weights: Vec<[f32; 4]>
+    pub indices: Vec<u32>
+    pub material: Option<u64>
+}
+
+pub struct LoadedMesh {
+    pub prims: Vec<LoadedPrim>
+}
+
+pub struct LoadedSkin {
+    pub joints: Vec<u64>
+    pub ibms: Vec<math.Mat4>
+}
+
+pub struct LoadedNode {
+    pub mesh: Option<u64>
+    pub skin: Option<u64>
+    pub visible: bool
+    pub children: Vec<u64>
+    pub translation: math.Vec3
+    pub rotation: math.Quat
+    pub scale: math.Vec3
+    pub matrix: Option<math.Mat4>
+}
+
+pub struct LoadedAnimChannel {
+    pub target_node: u64
+    pub path: gltf.AnimationPath
+    pub interp: gltf.AnimationInterpolation
+    pub times: Vec<f32>
+    pub vec3_vals: Vec<[f32; 3]>
+    pub quat_vals: Vec<[f32; 4]>
+}
+
+pub struct LoadedAnim {
+    pub duration: f32
+    pub channels: Vec<LoadedAnimChannel>
+}
+
+pub struct LoadedScene {
+    pub roots: Vec<u64>
+    pub nodes: Vec<LoadedNode>
+    pub meshes: Vec<LoadedMesh>
+    pub skins: Vec<LoadedSkin>
+    pub anims: Vec<LoadedAnim>
+    pub materials: Vec<LoadedMat>
+    pub textures: Vec<LoadedTexture>
+    pub images: Vec<Option<TexSpan>>
+    pub tex_atlas: Vec<u8>
+    pub bounds_lo: math.Vec3
+    pub bounds_hi: math.Vec3
+    pub has_bounds: bool
+    pub tri_count: u64
+    pub tex_decoded: u64
+    pub tex_skipped: u64
+    pub anim_duration: f32
+}
+
+pub fn mat4_from_f64(m: [f64; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), m[3].to_f32()),
+        math.Vec4.new(m[4].to_f32(), m[5].to_f32(), m[6].to_f32(), m[7].to_f32()),
+        math.Vec4.new(m[8].to_f32(), m[9].to_f32(), m[10].to_f32(), m[11].to_f32()),
+        math.Vec4.new(m[12].to_f32(), m[13].to_f32(), m[14].to_f32(), m[15].to_f32()),
+    )
+}
+
+pub fn mat4_from_f32(m: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(m[0], m[1], m[2], m[3]),
+        math.Vec4.new(m[4], m[5], m[6], m[7]),
+        math.Vec4.new(m[8], m[9], m[10], m[11]),
+        math.Vec4.new(m[12], m[13], m[14], m[15]),
+    )
+}
+
+priv fn resolved_tex_coord(base: u64, tr: Option<gltf.TextureTransform>) -> u64 {
+    match tr {
+        .Some(t) => t.tex_coord ?? base,
+        .None => base,
+    }
+}
+
+priv fn convert_tex_ref(info: Option<gltf.TextureInfo>) -> Option<LoadedTexRef> {
+    match info {
+        .None => .None,
+        .Some(t) => .Some(LoadedTexRef {
+            index: t.index,
+            tex_coord: resolved_tex_coord(t.tex_coord, t.transform),
+            transform: uv_transform_from_opt(t.transform),
+            scale: 1.0,
+        }),
+    }
+}
+
+priv fn convert_norm_ref(info: Option<gltf.NormalTextureInfo>) -> Option<LoadedTexRef> {
+    match info {
+        .None => .None,
+        .Some(t) => .Some(LoadedTexRef {
+            index: t.index,
+            tex_coord: resolved_tex_coord(t.tex_coord, t.transform),
+            transform: uv_transform_from_opt(t.transform),
+            scale: t.scale.to_f32(),
+        }),
+    }
+}
+
+priv fn convert_occ_ref(info: Option<gltf.OcclusionTextureInfo>) -> Option<LoadedTexRef> {
+    match info {
+        .None => .None,
+        .Some(t) => .Some(LoadedTexRef {
+            index: t.index,
+            tex_coord: resolved_tex_coord(t.tex_coord, t.transform),
+            transform: uv_transform_from_opt(t.transform),
+            scale: t.strength.to_f32(),
+        }),
+    }
+}
+
+priv fn default_mat() -> LoadedMat {
+    LoadedMat {
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        base_color_tex: .None,
+        metallic_factor: 1.0,
+        roughness_factor: 1.0,
+        mr_tex: .None,
+        normal_tex: .None,
+        occlusion_tex: .None,
+        emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0],
+        alpha_mode: .Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        unlit: false,
+    }
+}
+
+priv fn compute_smooth_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
+    let n = positions.len()
+    let out: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0, 0.0, 0.0])
+    let ntri = indices.len() / 3
+    for t in 0..ntri {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        if i0 < n && i1 < n && i2 < n {
+            let p0 = math.Vec3.new(positions[i0][0], positions[i0][1], positions[i0][2])
+            let p1 = math.Vec3.new(positions[i1][0], positions[i1][1], positions[i1][2])
+            let p2 = math.Vec3.new(positions[i2][0], positions[i2][1], positions[i2][2])
+            let fn_ = p1.sub(p0).cross(p2.sub(p0))
+            out[i0] = [out[i0][0] + fn_.x, out[i0][1] + fn_.y, out[i0][2] + fn_.z]
+            out[i1] = [out[i1][0] + fn_.x, out[i1][1] + fn_.y, out[i1][2] + fn_.z]
+            out[i2] = [out[i2][0] + fn_.x, out[i2][1] + fn_.y, out[i2][2] + fn_.z]
+        }
+    }
+    for i in 0..n {
+        let v = math.Vec3.new(out[i][0], out[i][1], out[i][2])
+        let unit = v.try_normalize() ?? math.Vec3.Y
+        out[i] = [unit.x, unit.y, unit.z]
+    }
+    out
+}
+
+priv fn triangulate_indices(mode: gltf.PrimitiveMode, move raw: Vec<u32>, vert_count: u64) -> Vec<u32> {
+    let seq: Vec<u32> = if raw.len() > 0 {
+        move raw
+    } else {
+        let s: Vec<u32> = Vec.with_capacity<u32>(vert_count)
+        for i in 0..vert_count {
+            s.push(i.to_u32())
+        }
+        move s
+    }
+    match mode {
+        .Triangles => {
+            let tri_len = (seq.len() / 3) * 3
+            if tri_len == seq.len() { move seq } else {
+                let out: Vec<u32> = Vec.with_capacity<u32>(tri_len)
+                for i in 0..tri_len { out.push(seq[i]) }
+                out
+            }
+        },
+        .TriangleStrip => {
+            let out: Vec<u32> = []
+            if seq.len() >= 3 {
+                for i in 0..(seq.len() - 2) {
+                    if (i & 1) == 0 {
+                        out.push(seq[i])
+                        out.push(seq[i + 1])
+                        out.push(seq[i + 2])
+                    } else {
+                        out.push(seq[i + 1])
+                        out.push(seq[i])
+                        out.push(seq[i + 2])
+                    }
+                }
+            }
+            out
+        },
+        .TriangleFan => {
+            let out: Vec<u32> = []
+            if seq.len() >= 3 {
+                for i in 1..(seq.len() - 1) {
+                    out.push(seq[0])
+                    out.push(seq[i])
+                    out.push(seq[i + 1])
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn read_colors(doc: gltf.Document, buffers: [Vec<u8>], acc_idx: u64, limits: gltf.Limits) -> Vec<[f32; 4]> fails { Error } {
+    if acc_idx >= doc.accessors.len() { return [] }
+    let t = doc.accessors[acc_idx].accessor_type
+    match t {
+        .Vec4 => try {
+            gltf.accessor_vec4_in(doc, buffers, acc_idx, limits)?
+        } catch {
+            e => fail Error.new("COLOR_0 vec4 read failed: ${e.message}")
+        },
+        .Vec3 => {
+            let v3 = try {
+                gltf.accessor_vec3_in(doc, buffers, acc_idx, limits)?
+            } catch {
+                e => fail Error.new("COLOR_0 vec3 read failed: ${e.message}")
+            }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(v3.len())
+            for c in v3 {
+                out.push([c[0], c[1], c[2], 1.0])
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn build_scene_inner(
+    doc: gltf.Document,
+    buffers: [Vec<u8>],
+    move images: Vec<Option<TexSpan>>,
+    move tex_atlas: Vec<u8>,
+    tex_decoded: u64,
+    tex_skipped: u64,
+    limits: gltf.Limits,
+) -> LoadedScene fails { Error } {
+    let textures: Vec<LoadedTexture> = []
+    for tex in doc.textures {
+        let img_idx = match tex.source {
+            .Some(i) => i,
+            .None => u64.MAX,
+        }
+        let samp = match tex.sampler {
+            .Some(si) => {
+                if si < doc.samplers.len() {
+                    let s = doc.samplers[si]
+                    let is_near = match s.mag_filter {
+                        .Some(_) => is_nearest_filter(s.mag_filter),
+                        .None => is_nearest_filter(s.min_filter),
+                    }
+                    SamplerState {
+                        wrap_s: s.wrap_s,
+                        wrap_t: s.wrap_t,
+                        nearest: is_near,
+                    }
+                } else {
+                    SamplerState.default()
+                }
+            },
+            .None => SamplerState.default(),
+        }
+        textures.push(LoadedTexture { image: img_idx, sampler: samp })
+    }
+
+    let materials: Vec<LoadedMat> = []
+    for mat in doc.materials {
+        let em_str = (mat.ext.emissive_strength ?? 1.0).to_f32()
+        materials.push(LoadedMat {
+            base_color_factor: [
+                mat.pbr.base_color_factor[0].to_f32(),
+                mat.pbr.base_color_factor[1].to_f32(),
+                mat.pbr.base_color_factor[2].to_f32(),
+                mat.pbr.base_color_factor[3].to_f32(),
+            ],
+            base_color_tex: convert_tex_ref(mat.pbr.base_color_texture),
+            metallic_factor: mat.pbr.metallic_factor.to_f32(),
+            roughness_factor: mat.pbr.roughness_factor.to_f32(),
+            mr_tex: convert_tex_ref(mat.pbr.metallic_roughness_texture),
+            normal_tex: convert_norm_ref(mat.normal_texture),
+            occlusion_tex: convert_occ_ref(mat.occlusion_texture),
+            emissive_tex: convert_tex_ref(mat.emissive_texture),
+            emissive_factor: [
+                mat.emissive_factor[0].to_f32() * em_str,
+                mat.emissive_factor[1].to_f32() * em_str,
+                mat.emissive_factor[2].to_f32() * em_str,
+            ],
+            alpha_mode: mat.alpha_mode,
+            alpha_cutoff: mat.alpha_cutoff.to_f32(),
+            double_sided: mat.double_sided,
+            unlit: mat.ext.unlit,
+        })
+    }
+
+    let meshes: Vec<LoadedMesh> = []
+    let tri_count: u64 = 0
+    for mesh in doc.meshes {
+        let prims: Vec<LoadedPrim> = []
+        for prim in mesh.primitives {
+            if prim.draco is .Some(_) {
+                fail Error.new("KHR_draco_mesh_compression is not supported by gltf_render yet")
+            }
+            let pos_idx = match gltf.primitive_attribute(prim, "POSITION") {
+                .Some(i) => i,
+                .None => continue,
+            }
+            let positions = try {
+                gltf.accessor_vec3_in(doc, buffers, pos_idx, limits)?
+            } catch {
+                e => fail Error.new("POSITION read failed: ${e.message}")
+            }
+            let raw_idx: Vec<u32> = match prim.indices {
+                .Some(ii) => try {
+                    gltf.accessor_indices_in(doc, buffers, ii, limits)?
+                } catch {
+                    e => fail Error.new("indices read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let indices = triangulate_indices(prim.mode, move raw_idx, positions.len())
+            if indices.len() == 0 { continue }
+            tri_count = tri_count + indices.len() / 3
+            let normals: Vec<[f32; 3]> = match gltf.primitive_attribute(prim, "NORMAL") {
+                .Some(ni) => try {
+                    gltf.accessor_vec3_in(doc, buffers, ni, limits)?
+                } catch {
+                    e => fail Error.new("NORMAL read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let final_normals = if normals.len() == positions.len() {
+                move normals
+            } else {
+                compute_smooth_normals(positions.view_of(), indices.view_of())
+            }
+            let tangents: Vec<[f32; 4]> = match gltf.primitive_attribute(prim, "TANGENT") {
+                .Some(ti) => try {
+                    gltf.accessor_vec4_in(doc, buffers, ti, limits)?
+                } catch {
+                    e => fail Error.new("TANGENT read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let uv0: Vec<[f32; 2]> = match gltf.primitive_attribute(prim, "TEXCOORD_0") {
+                .Some(u0i) => try {
+                    gltf.accessor_vec2_in(doc, buffers, u0i, limits)?
+                } catch {
+                    e => fail Error.new("TEXCOORD_0 read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let uv1: Vec<[f32; 2]> = match gltf.primitive_attribute(prim, "TEXCOORD_1") {
+                .Some(u1i) => try {
+                    gltf.accessor_vec2_in(doc, buffers, u1i, limits)?
+                } catch {
+                    e => fail Error.new("TEXCOORD_1 read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let colors: Vec<[f32; 4]> = match gltf.primitive_attribute(prim, "COLOR_0") {
+                .Some(ci) => read_colors(doc, buffers, ci, limits)?,
+                .None => [],
+            }
+            let joints: Vec<[u16; 4]> = match gltf.primitive_attribute(prim, "JOINTS_0") {
+                .Some(ji) => try {
+                    gltf.accessor_joints_in(doc, buffers, ji, limits)?
+                } catch {
+                    e => fail Error.new("JOINTS_0 read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            let weights: Vec<[f32; 4]> = match gltf.primitive_attribute(prim, "WEIGHTS_0") {
+                .Some(wi) => try {
+                    gltf.accessor_vec4_in(doc, buffers, wi, limits)?
+                } catch {
+                    e => fail Error.new("WEIGHTS_0 read failed: ${e.message}")
+                },
+                .None => [],
+            }
+            prims.push(LoadedPrim {
+                positions: move positions,
+                normals: move final_normals,
+                tangents: move tangents,
+                uv0: move uv0,
+                uv1: move uv1,
+                colors: move colors,
+                joints: move joints,
+                weights: move weights,
+                indices: move indices,
+                material: prim.material,
+            })
+        }
+        meshes.push(LoadedMesh { prims: move prims })
+    }
+
+    let skins: Vec<LoadedSkin> = []
+    for sk in doc.skins {
+        let ibms: Vec<math.Mat4> = []
+        match sk.inverse_bind_matrices {
+            .Some(ibm_idx) => {
+                let mats = try {
+                    gltf.accessor_mat4_in(doc, buffers, ibm_idx, limits)?
+                } catch {
+                    e => fail Error.new("IBM read failed: ${e.message}")
+                }
+                for m in mats {
+                    ibms.push(mat4_from_f32(m))
+                }
+            },
+            .None => {
+                for _ in 0..sk.joints.len() {
+                    ibms.push(math.Mat4.IDENTITY)
+                }
+            },
+        }
+        skins.push(LoadedSkin { joints: sk.joints.clone(), ibms: move ibms })
+    }
+
+    let nodes: Vec<LoadedNode> = []
+    for n in doc.nodes {
+        let mat_opt: Option<math.Mat4> = match n.matrix {
+            .Some(m) => .Some(mat4_from_f64(m)),
+            .None => .None,
+        }
+        nodes.push(LoadedNode {
+            mesh: n.mesh,
+            skin: n.skin,
+            visible: n.visible,
+            children: n.children.clone(),
+            translation: math.Vec3.new(n.translation[0].to_f32(), n.translation[1].to_f32(), n.translation[2].to_f32()),
+            rotation: math.Quat.from_xyzw(n.rotation[0].to_f32(), n.rotation[1].to_f32(), n.rotation[2].to_f32(), n.rotation[3].to_f32()),
+            scale: math.Vec3.new(n.scale[0].to_f32(), n.scale[1].to_f32(), n.scale[2].to_f32()),
+            matrix: mat_opt,
+        })
+    }
+
+    let roots: Vec<u64> = []
+    if doc.scenes.len() > 0 {
+        let si = doc.scene ?? 0
+        if si < doc.scenes.len() {
+            for r in doc.scenes[si].nodes {
+                roots.push(r)
+            }
+        }
+    } else {
+        for i in 0..doc.nodes.len() {
+            roots.push(i)
+        }
+    }
+
+    let anims: Vec<LoadedAnim> = []
+    let max_duration: f32 = 0.0
+    for anim in doc.animations {
+        let channels: Vec<LoadedAnimChannel> = []
+        let anim_dur: f32 = 0.0
+        for ch in anim.channels {
+            let tn = match ch.target_node {
+                .Some(n) => n,
+                .None => continue,
+            }
+            if ch.sampler >= anim.samplers.len() { continue }
+            let smp = anim.samplers[ch.sampler]
+            let times = try {
+                gltf.accessor_scalar_f32_in(doc, buffers, smp.input, limits)?
+            } catch {
+                e => fail Error.new("animation input read failed: ${e.message}")
+            }
+            if times.len() == 0 { continue }
+            let last_t = times[times.len() - 1]
+            if std.f32.is_finite(last_t) && last_t > anim_dur {
+                anim_dur = last_t
+            }
+            match ch.target_path {
+                .Translation => {
+                    let vals = try {
+                        gltf.accessor_vec3_in(doc, buffers, smp.output, limits)?
+                    } catch {
+                        e => fail Error.new("animation translation read failed: ${e.message}")
+                    }
+                    channels.push(LoadedAnimChannel {
+                        target_node: tn,
+                        path: .Translation,
+                        interp: smp.interpolation,
+                        times: move times,
+                        vec3_vals: move vals,
+                        quat_vals: [],
+                    })
+                },
+                .Scale => {
+                    let vals = try {
+                        gltf.accessor_vec3_in(doc, buffers, smp.output, limits)?
+                    } catch {
+                        e => fail Error.new("animation scale read failed: ${e.message}")
+                    }
+                    channels.push(LoadedAnimChannel {
+                        target_node: tn,
+                        path: .Scale,
+                        interp: smp.interpolation,
+                        times: move times,
+                        vec3_vals: move vals,
+                        quat_vals: [],
+                    })
+                },
+                .Rotation => {
+                    let vals = try {
+                        gltf.accessor_vec4_in(doc, buffers, smp.output, limits)?
+                    } catch {
+                        e => fail Error.new("animation rotation read failed: ${e.message}")
+                    }
+                    channels.push(LoadedAnimChannel {
+                        target_node: tn,
+                        path: .Rotation,
+                        interp: smp.interpolation,
+                        times: move times,
+                        vec3_vals: [],
+                        quat_vals: move vals,
+                    })
+                },
+                _ => {},
+            }
+        }
+        if anim_dur > max_duration { max_duration = anim_dur }
+        anims.push(LoadedAnim { duration: anim_dur, channels: move channels })
+    }
+
+    let scene = LoadedScene {
+        roots: move roots,
+        nodes: move nodes,
+        meshes: move meshes,
+        skins: move skins,
+        anims: move anims,
+        materials: move materials,
+        textures: move textures,
+        images: move images,
+        tex_atlas: move tex_atlas,
+        bounds_lo: math.Vec3.ZERO,
+        bounds_hi: math.Vec3.ZERO,
+        has_bounds: false,
+        tri_count,
+        tex_decoded,
+        tex_skipped,
+        anim_duration: max_duration,
+    }
+    compute_scene_bounds(mut scene)
+    scene
+}
+
+priv fn compute_scene_bounds(mut scene: LoadedScene) {
+    let (worlds, vis) = evaluate_world_matrices_and_vis(scene, .None, 0.0)
+    let lo = math.Vec3.splat(std.f32.MAX)
+    let hi = math.Vec3.splat(-std.f32.MAX)
+    let found = false
+    for ni in 0..scene.nodes.len() {
+        if !vis[ni] { continue }
+        let node = scene.nodes[ni]
+        let mi = match node.mesh {
+            .Some(m) => m,
+            .None => continue,
+        }
+        if mi >= scene.meshes.len() { continue }
+        let wm = worlds[ni]
+        let is_skinned = node.skin is .Some(_)
+        let joint_mats: Vec<math.Mat4> = match node.skin {
+            .Some(si) => evaluate_joint_matrices(scene, worlds.view_of(), si),
+            .None => [],
+        }
+        for prim in scene.meshes[mi].prims {
+            for vi in 0..prim.positions.len() {
+                let p_local = math.Vec3.new(prim.positions[vi][0], prim.positions[vi][1], prim.positions[vi][2])
+                let wp = if is_skinned && vi < prim.joints.len() && vi < prim.weights.len() && joint_mats.len() > 0 {
+                    let sm = compute_skin_matrix(prim.joints[vi], prim.weights[vi], joint_mats.view_of())
+                    sm.transform_point3(p_local)
+                } else {
+                    wm.transform_point3(p_local)
+                }
+                if wp.is_finite() {
+                    if !found {
+                        lo = wp
+                        hi = wp
+                        found = true
+                    } else {
+                        lo = lo.min(wp)
+                        hi = hi.max(wp)
+                    }
+                }
+            }
+        }
+    }
+    scene.bounds_lo = lo
+    scene.bounds_hi = hi
+    scene.has_bounds = found
+}
+
+priv fn push_decoded_image(
+    img_bytes: [u8],
+    max_atlas_bytes: u64,
+    mut atlas: Vec<u8>,
+    mut images: Vec<Option<TexSpan>>,
+    mut decoded: u64,
+    mut skipped: u64,
+) fails { Error } {
+    let res = try {
+        decode_texture(img_bytes)?
+    }
+    match move res {
+        .Ok(t) => {
+            if t.pixels.len() > max_atlas_bytes || atlas.len() > max_atlas_bytes - t.pixels.len() {
+                fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)")
+            }
+            let offset = atlas.len()
+            atlas.append_move(move t.pixels)
+            images.push(Option<TexSpan>.Some(TexSpan { offset, w: t.w, h: t.h }))
+            decoded = decoded + 1
+        },
+        .Err(_) => {
+            images.push(Option<TexSpan>.None)
+            skipped = skipped + 1
+        },
+    }
+}
+
+pub fn load_glb_with_atlas_limit(bytes: [u8], limits: gltf.Limits, max_atlas_bytes: u64) -> LoadedScene fails { Error } {
+    let (doc, bin) = try {
+        gltf.parse_glb_document(bytes, limits)?
+    } catch {
+        e => fail Error.new("GLB parse failed: ${e.message}")
+    }
+    try {
+        gltf.check_required_extensions(doc, SUPPORTED_EXTENSIONS)?
+    } catch {
+        e => fail Error.new("unsupported required extension: ${e.message}")
+    }
+    let buffers = try {
+        gltf.resolve_all_buffers(doc, bin.view_of(), limits)?
+    } catch {
+        e => fail Error.new("buffer resolve failed: ${e.message}")
+    }
+    let images: Vec<Option<TexSpan>> = []
+    let atlas: Vec<u8> = []
+    let tex_decoded: u64 = 0
+    let tex_skipped: u64 = 0
+    for i in 0..doc.images.len() {
+        let resolved = try {
+            gltf.resolve_image_in(doc, buffers.view_of(), i, limits)?
+        }
+        match move resolved {
+            .Ok((_, img_bytes)) => {
+                push_decoded_image(img_bytes.view_of(), max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+            },
+            .Err(_) => {
+                images.push(Option<TexSpan>.None)
+                tex_skipped = tex_skipped + 1
+            },
+        }
+    }
+    build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?
+}
+
+pub fn load_glb(bytes: [u8], limits: gltf.Limits) -> LoadedScene fails { Error } {
+    load_glb_with_atlas_limit(bytes, limits, DEFAULT_MAX_ATLAS_BYTES)?
+}
+
+pub fn load_gltf_with_atlas_limit(json_bytes: [u8], glb_bin: [u8], limits: gltf.Limits, max_atlas_bytes: u64) -> LoadedScene needs { gltf.ResourceLoader } fails { Error } {
+    let doc = try {
+        gltf.parse(json_bytes, limits)?
+    } catch {
+        e => fail Error.new("glTF parse failed: ${e.message}")
+    }
+    try {
+        gltf.check_required_extensions(doc, SUPPORTED_EXTENSIONS)?
+    } catch {
+        e => fail Error.new("unsupported required extension: ${e.message}")
+    }
+    let buffers = try {
+        gltf.resolve_all_buffers_with(doc, glb_bin, limits)?
+    } catch {
+        e => fail Error.new("buffer resolve failed: ${e.message}")
+    }
+    let images: Vec<Option<TexSpan>> = []
+    let atlas: Vec<u8> = []
+    let tex_decoded: u64 = 0
+    let tex_skipped: u64 = 0
+    for i in 0..doc.images.len() {
+        let resolved = try {
+            gltf.resolve_image_with(doc, buffers.view_of(), i, limits)?
+        }
+        match move resolved {
+            .Ok((_, img_bytes)) => {
+                push_decoded_image(img_bytes.view_of(), max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+            },
+            .Err(_) => {
+                images.push(Option<TexSpan>.None)
+                tex_skipped = tex_skipped + 1
+            },
+        }
+    }
+    build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?
+}
+
+pub fn load_gltf_with(json_bytes: [u8], glb_bin: [u8], limits: gltf.Limits) -> LoadedScene needs { gltf.ResourceLoader } fails { Error } {
+    load_gltf_with_atlas_limit(json_bytes, glb_bin, limits, DEFAULT_MAX_ATLAS_BYTES)?
+}
+
+pub fn default_camera(scene: LoadedScene, yaw: f32, pitch: f32, dist_scale: f32, yfov: f32) -> Camera {
+    let tgt = if scene.has_bounds {
+        scene.bounds_lo.add(scene.bounds_hi).scale(0.5)
+    } else {
+        math.Vec3.ZERO
+    }
+    let ext = if scene.has_bounds {
+        scene.bounds_hi.sub(scene.bounds_lo)
+    } else {
+        math.Vec3.splat(1.0)
+    }
+    let radius = std.f32.max(0.5 * ext.length(), 0.05)
+    let dist = radius * dist_scale
+    let cp = std.f32.cos(pitch)
+    let eye = math.Vec3.new(
+        tgt.x + dist * cp * std.f32.sin(yaw),
+        tgt.y + dist * std.f32.sin(pitch),
+        tgt.z + dist * cp * std.f32.cos(yaw),
+    )
+    Camera {
+        eye,
+        target: tgt,
+        up: math.Vec3.Y,
+        yfov,
+        znear: std.f32.max(dist * 0.005, 0.005),
+        zfar: std.f32.max(dist * 20.0, 100.0),
+    }
+}

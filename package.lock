@@ -1,0 +1,39 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "gltf"
+      url: "https://github.com/TON14/blood-gltf.git"
+      version: "0.6.0"
+      ref: "refs/tags/v0.6.0"
+      commit: "c9751fe76c37cd9b2b3547256adcdc3912520a7f"
+      hash: "blake3:42c5cb1932f1489fcd5398e71eb71ebadb8ea37036e74f3a853bb492572fcce6"
+      deps: ["meshopt"]
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:6dba10b7f9e0aef2f515c07d23c228e647f38ad3ec5876fc211a4ec369fcfbf1"
+      path: "pkg/math"
+    }
+    LockedDep {
+      name: "meshopt"
+      url: "https://github.com/TON14/blood-meshopt.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "4c2e1ec4abe87f9601bf1e3df6efdf038212b8a5"
+      hash: "blake3:27e5306845b355884b3d1b0c7e1c72756d6c72d4987306b12a198352e89adb31"
+    }
+  ]
+}

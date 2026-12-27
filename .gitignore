@@ -1,0 +1,12 @@
+.blood-cache/
+target/
+*.wasm
+*.o
+*.so
+*.dylib
+*.a
+dist/
+out/
+__pycache__/
+*.png
+!docs/*.png

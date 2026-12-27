@@ -1,0 +1,776 @@
+namespace gltf_render
+
+priv struct Vertex {
+    clip: math.Vec4
+    world: math.Vec3
+    normal: math.Vec3
+    tangent: math.Vec4
+    uv0: [f32; 2]
+    uv1: [f32; 2]
+    color: [f32; 4]
+}
+
+priv struct BlendTri {
+    sort_z: f32
+    v0: Vertex
+    v1: Vertex
+    v2: Vertex
+    mat_idx: Option<u64>
+    has_tangent: bool
+    flip_winding: bool
+}
+
+priv fn lerp_v(a: Vertex, b: Vertex, t: f32) -> Vertex {
+    Vertex {
+        clip: a.clip.add(b.clip.sub(a.clip).scale(t)),
+        world: a.world.lerp(b.world, t),
+        normal: a.normal.lerp(b.normal, t),
+        tangent: a.tangent.add(b.tangent.sub(a.tangent).scale(t)),
+        uv0: [a.uv0[0] + (b.uv0[0] - a.uv0[0]) * t, a.uv0[1] + (b.uv0[1] - a.uv0[1]) * t],
+        uv1: [a.uv1[0] + (b.uv1[0] - a.uv1[0]) * t, a.uv1[1] + (b.uv1[1] - a.uv1[1]) * t],
+        color: [
+            a.color[0] + (b.color[0] - a.color[0]) * t,
+            a.color[1] + (b.color[1] - a.color[1]) * t,
+            a.color[2] + (b.color[2] - a.color[2]) * t,
+            a.color[3] + (b.color[3] - a.color[3]) * t,
+        ],
+    }
+}
+
+/// Clips a triangle against near plane (`clip.z >= 0.0` and `clip.w >= eps`).
+/// Caller checks the unclipped fast path first so 99%+ of triangles avoid allocating.
+priv fn clip_near(v0: Vertex, v1: Vertex, v2: Vertex, eps: f32) -> Vec<Vertex> {
+    let inp: [Vertex; 3] = [v0.clone(), v1.clone(), v2.clone()]
+    // Sutherland-Hodgman pass 1: clip.z >= 0
+    let poly: Vec<Vertex> = Vec.with_capacity<Vertex>(5)
+    let prev = inp[2].clone()
+    let prev_d = prev.clip.z
+    for i in 0..3 {
+        let cur = inp[i].clone()
+        let cur_d = cur.clip.z
+        let prev_in = prev_d >= 0.0
+        let cur_in = cur_d >= 0.0
+        if cur_in != prev_in {
+            let denom = prev_d - cur_d
+            let t = if denom.abs() > 1.0e-8 { std.f32.clamp(prev_d / denom, 0.0, 1.0) } else { 0.0 }
+            poly.push(lerp_v(prev, cur, t))
+        }
+        if cur_in {
+            poly.push(cur.clone())
+        }
+        prev = move cur
+        prev_d = cur_d
+    }
+    if poly.len() < 3 { return [] }
+    // Pass 2: clip.w >= eps
+    let out: Vec<Vertex> = Vec.with_capacity<Vertex>(5)
+    let p2 = poly[poly.len() - 1].clone()
+    let pd2 = p2.clip.w - eps
+    for i in 0..poly.len() {
+        let cur = poly[i].clone()
+        let cd = cur.clip.w - eps
+        let pin = pd2 >= 0.0
+        let cin = cd >= 0.0
+        if cin != pin {
+            let denom = pd2 - cd
+            let t = if denom.abs() > 1.0e-8 { std.f32.clamp(pd2 / denom, 0.0, 1.0) } else { 0.0 }
+            out.push(lerp_v(p2, cur, t))
+        }
+        if cin {
+            out.push(cur.clone())
+        }
+        p2 = move cur
+        pd2 = cd
+    }
+    out
+}
+
+priv fn mat4_add_scaled(acc: math.Mat4, m: math.Mat4, s: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        acc.x_axis.add(m.x_axis.scale(s)),
+        acc.y_axis.add(m.y_axis.scale(s)),
+        acc.z_axis.add(m.z_axis.scale(s)),
+        acc.w_axis.add(m.w_axis.scale(s)),
+    )
+}
+
+priv fn mat4_zero() -> math.Mat4 {
+    math.Mat4.from_cols(math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO)
+}
+
+/// Computes linear blend skinning matrix ignoring negative weights and out-of-bounds joint indices.
+/// Falls back to `Mat4.IDENTITY` when no valid positive weight remains.
+pub fn compute_skin_matrix(joints: [u16; 4], weights: [f32; 4], joint_mats: [math.Mat4]) -> math.Mat4 {
+    let valid_w: f32 = 0.0
+    for k in 0..4 {
+        let jk = joints[k].to_u64()
+        let wk = weights[k]
+        if std.f32.is_finite(wk) && wk > 0.0 && jk < joint_mats.len() {
+            valid_w = valid_w + wk
+        }
+    }
+    if !(valid_w > 1.0e-6) {
+        return math.Mat4.IDENTITY
+    }
+    let inv_ws = 1.0 / valid_w
+    let skin_m = mat4_zero()
+    for k in 0..4 {
+        let jk = joints[k].to_u64()
+        let wk = weights[k]
+        if std.f32.is_finite(wk) && wk > 0.0 && jk < joint_mats.len() {
+            skin_m = mat4_add_scaled(skin_m, joint_mats[jk], wk * inv_ws)
+        }
+    }
+    skin_m
+}
+
+priv fn sample_tex_ref(scene: LoadedScene, atlas: [u8], tr: LoadedTexRef, uv0: [f32; 2], uv1: [f32; 2]) -> Option<[f32; 4]> {
+    if tr.index >= scene.textures.len() { return .None }
+    let tex = scene.textures[tr.index]
+    if tex.image >= scene.images.len() { return .None }
+    let raw_uv = if tr.tex_coord == 1 { uv1 } else { uv0 }
+    let uv = apply_uv_transform(raw_uv, tr.transform)
+    match scene.images[tex.image] {
+        .Some(span) => .Some(sample_rgba_span(atlas, span, tex.sampler, uv[0], uv[1])),
+        .None => .None,
+    }
+}
+
+priv fn resolve_norm_uv(mat: LoadedMat, uv0: [f32; 2], uv1: [f32; 2]) -> [f32; 2] {
+    match mat.normal_tex {
+        .Some(tr) => {
+            let raw = if tr.tex_coord == 1 { uv1 } else { uv0 }
+            apply_uv_transform(raw, tr.transform)
+        },
+        .None => uv0,
+    }
+}
+
+priv fn shade_fragment(
+    scene: LoadedScene,
+    atlas: [u8],
+    srgb_lut: [f32],
+    mat: LoadedMat,
+    config: RenderConfig,
+    eye: math.Vec3,
+    world_pos: math.Vec3,
+    n_in: math.Vec3,
+    t_in: math.Vec4,
+    has_tangent: bool,
+    flip_winding: bool,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    vcolor: [f32; 4],
+    is_back: bool,
+    dpdx: math.Vec3,
+    dpdy: math.Vec3,
+    duvdx: [f32; 2],
+    duvdy: [f32; 2],
+) -> (bool, [u8; 4]) {
+    let base_r = mat.base_color_factor[0] * vcolor[0]
+    let base_g = mat.base_color_factor[1] * vcolor[1]
+    let base_b = mat.base_color_factor[2] * vcolor[2]
+    let alpha = mat.base_color_factor[3] * vcolor[3]
+    match mat.base_color_tex {
+        .Some(tr) => {
+            match sample_tex_ref(scene, atlas, tr, uv0, uv1) {
+                .Some(s) => {
+                    base_r = base_r * srgb_to_linear_lut(s[0], srgb_lut)
+                    base_g = base_g * srgb_to_linear_lut(s[1], srgb_lut)
+                    base_b = base_b * srgb_to_linear_lut(s[2], srgb_lut)
+                    alpha = alpha * s[3]
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    match mat.alpha_mode {
+        .Mask => {
+            if alpha < mat.alpha_cutoff { return (false, [0, 0, 0, 0]) }
+            alpha = 1.0
+        },
+        .Opaque => { alpha = 1.0 },
+        .Blend => {
+            if alpha <= 0.002 { return (false, [0, 0, 0, 0]) }
+        },
+    }
+
+    if config.unlit_mode || mat.unlit {
+        let out_r = to_u8_color(linear_to_srgb(base_r))
+        let out_g = to_u8_color(linear_to_srgb(base_g))
+        let out_b = to_u8_color(linear_to_srgb(base_b))
+        let out_a = to_u8_color(alpha)
+        return (true, [out_r, out_g, out_b, out_a])
+    }
+
+    let n = n_in.try_normalize() ?? math.Vec3.Y
+    if is_back { n = n.neg() }
+
+    // Normal mapping with proper mirrored-scale and cotangent handedness
+    match mat.normal_tex {
+        .Some(tr) => {
+            match sample_tex_ref(scene, atlas, tr, uv0, uv1) {
+                .Some(ns) => {
+                    let tx = (ns[0] * 2.0 - 1.0) * tr.scale
+                    let ty = (ns[1] * 2.0 - 1.0) * tr.scale
+                    let tz = ns[2] * 2.0 - 1.0
+                    let t_vec: math.Vec3 = math.Vec3.ZERO
+                    let sign: f32 = 1.0
+                    if has_tangent {
+                        let raw_t = math.Vec3.new(t_in.x, t_in.y, t_in.z)
+                        let ortho = raw_t.sub(n.scale(n.dot(raw_t)))
+                        t_vec = ortho.try_normalize() ?? math.Vec3.ZERO
+                        sign = if t_in.w < 0.0 { -1.0 } else { 1.0 }
+                        if flip_winding { sign = -sign }
+                    } else {
+                        // Analytical cotangent frame from triangle world edges / resolved normal-map UVs
+                        let det = duvdx[0] * duvdy[1] - duvdx[1] * duvdy[0]
+                        if det.abs() > 1.0e-10 {
+                            let inv_det = 1.0 / det
+                            let raw_t = dpdx.scale(duvdy[1] * inv_det).sub(dpdy.scale(duvdx[1] * inv_det))
+                            let raw_b = dpdy.scale(duvdx[0] * inv_det).sub(dpdx.scale(duvdy[0] * inv_det))
+                            let ortho = raw_t.sub(n.scale(n.dot(raw_t)))
+                            t_vec = ortho.try_normalize() ?? math.Vec3.ZERO
+                            if t_vec.length_sq() > 0.5 && n.cross(t_vec).dot(raw_b) < 0.0 {
+                                sign = -1.0
+                            }
+                        }
+                    }
+                    if t_vec.length_sq() > 0.5 {
+                        let b_vec = n.cross(t_vec).scale(sign).normalize_or_zero()
+                        let mapped = t_vec.scale(tx).add(b_vec.scale(ty)).add(n.scale(tz))
+                        n = mapped.try_normalize() ?? n
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let metallic = mat.metallic_factor
+    let roughness = mat.roughness_factor
+    match mat.mr_tex {
+        .Some(tr) => {
+            match sample_tex_ref(scene, atlas, tr, uv0, uv1) {
+                .Some(s) => {
+                    roughness = roughness * s[1]
+                    metallic = metallic * s[2]
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    metallic = std.f32.clamp(metallic, 0.0, 1.0)
+    roughness = std.f32.clamp(roughness, 0.04, 1.0)
+
+    let ao: f32 = 1.0
+    match mat.occlusion_tex {
+        .Some(tr) => {
+            match sample_tex_ref(scene, atlas, tr, uv0, uv1) {
+                .Some(s) => {
+                    ao = std.f32.clamp(1.0 + tr.scale * (s[0] - 1.0), 0.0, 1.0)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let v = eye.sub(world_pos).try_normalize() ?? math.Vec3.Z
+    let n_dot_v = std.f32.max(n.dot(v), 0.001)
+    let f0_r = 0.04 + (base_r - 0.04) * metallic
+    let f0_g = 0.04 + (base_g - 0.04) * metallic
+    let f0_b = 0.04 + (base_b - 0.04) * metallic
+    let diff_r = base_r * (1.0 - metallic)
+    let diff_g = base_g * (1.0 - metallic)
+    let diff_b = base_b * (1.0 - metallic)
+
+    let a_rough = roughness * roughness
+    let a2 = a_rough * a_rough
+    let k_g = ((roughness + 1.0) * (roughness + 1.0)) * 0.125
+    let inv_pi = std.f32.INV_PI
+
+    // Key light + soft fill light (Cook-Torrance GGX)
+    let l1 = config.key_light_dir.normalize_or_zero()
+    let l2 = math.Vec3.new(-0.55, 0.25, -0.65).normalize_or_zero()
+    let col_r: f32 = 0.0
+    let col_g: f32 = 0.0
+    let col_b: f32 = 0.0
+    for li in 0..2 {
+        let l = if li == 0 { l1 } else { l2 }
+        let rad_r: f32 = if li == 0 { 2.6 } else { 0.85 }
+        let rad_g: f32 = if li == 0 { 2.55 } else { 0.90 }
+        let rad_b: f32 = if li == 0 { 2.45 } else { 1.05 }
+        let n_dot_l = std.f32.max(n.dot(l), 0.0)
+        if n_dot_l > 0.0 {
+            let h = v.add(l).try_normalize() ?? n
+            let n_dot_h = std.f32.max(n.dot(h), 0.0)
+            let v_dot_h = std.f32.max(v.dot(h), 0.0)
+            let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+            let d_ggx = a2 / std.f32.max(std.f32.PI * denom * denom, 1.0e-6)
+            let gv = n_dot_v / (n_dot_v * (1.0 - k_g) + k_g)
+            let gl = n_dot_l / (n_dot_l * (1.0 - k_g) + k_g)
+            let g_term = gv * gl
+            let one_m = 1.0 - v_dot_h
+            let fres = one_m * one_m * one_m * one_m * one_m
+            let fr = f0_r + (1.0 - f0_r) * fres
+            let fg = f0_g + (1.0 - f0_g) * fres
+            let fb = f0_b + (1.0 - f0_b) * fres
+            let spec_scale = (d_ggx * g_term) / std.f32.max(4.0 * n_dot_v * n_dot_l, 0.001)
+            let kd_r = (1.0 - fr) * diff_r * inv_pi
+            let kd_g = (1.0 - fg) * diff_g * inv_pi
+            let kd_b = (1.0 - fb) * diff_b * inv_pi
+            col_r = col_r + (kd_r + fr * spec_scale) * rad_r * n_dot_l
+            col_g = col_g + (kd_g + fg * spec_scale) * rad_g * n_dot_l
+            col_b = col_b + (kd_b + fb * spec_scale) * rad_b * n_dot_l
+        }
+    }
+
+    // Hemisphere ambient diffuse + analytic sky/ground reflection bounce for metals
+    let hemi = n.y * 0.5 + 0.5
+    let amb_r = (0.14 + 0.36 * hemi) * config.ambient_strength * ao
+    let amb_g = (0.13 + 0.38 * hemi) * config.ambient_strength * ao
+    let amb_b = (0.12 + 0.44 * hemi) * config.ambient_strength * ao
+    let r_dir = n.scale(2.0 * n.dot(v)).sub(v)
+    let r_hemi = std.f32.clamp(r_dir.y * 0.5 + 0.5, 0.0, 1.0)
+    let env_r = (0.16 + 0.55 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+    let env_g = (0.16 + 0.58 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+    let env_b = (0.18 + 0.66 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+    let mv_1 = 1.0 - n_dot_v
+    let fres_v = mv_1 * mv_1 * mv_1 * mv_1 * mv_1
+    let fr_v = f0_r + (std.f32.max(1.0 - roughness, f0_r) - f0_r) * fres_v
+    let fg_v = f0_g + (std.f32.max(1.0 - roughness, f0_g) - f0_g) * fres_v
+    let fb_v = f0_b + (std.f32.max(1.0 - roughness, f0_b) - f0_b) * fres_v
+    col_r = col_r + diff_r * amb_r + env_r * fr_v
+    col_g = col_g + diff_g * amb_g + env_g * fg_v
+    col_b = col_b + diff_b * amb_b + env_b * fb_v
+
+    // Emissive
+    let em_r = mat.emissive_factor[0]
+    let em_g = mat.emissive_factor[1]
+    let em_b = mat.emissive_factor[2]
+    match mat.emissive_tex {
+        .Some(tr) => {
+            match sample_tex_ref(scene, atlas, tr, uv0, uv1) {
+                .Some(s) => {
+                    em_r = em_r * srgb_to_linear_lut(s[0], srgb_lut)
+                    em_g = em_g * srgb_to_linear_lut(s[1], srgb_lut)
+                    em_b = em_b * srgb_to_linear_lut(s[2], srgb_lut)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    col_r = col_r + em_r
+    col_g = col_g + em_g
+    col_b = col_b + em_b
+
+    // ACES filmic tone map + sRGB encode
+    let out_r = to_u8_color(linear_to_srgb(aces_tonemap(col_r)))
+    let out_g = to_u8_color(linear_to_srgb(aces_tonemap(col_g)))
+    let out_b = to_u8_color(linear_to_srgb(aces_tonemap(col_b)))
+    let out_a = to_u8_color(alpha)
+    (true, [out_r, out_g, out_b, out_a])
+}
+
+priv fn rasterize_tri(
+    mut fb: Framebuffer,
+    scene: LoadedScene,
+    atlas: [u8],
+    srgb_lut: [f32],
+    mat: LoadedMat,
+    config: RenderConfig,
+    eye: math.Vec3,
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+    has_tangent: bool,
+    flip_winding: bool,
+    write_depth: bool,
+) -> bool {
+    if !(v0.clip.w > 0.0) || !(v1.clip.w > 0.0) || !(v2.clip.w > 0.0) { return false }
+    let w_f = fb.w.to_f32()
+    let h_f = fb.h.to_f32()
+    let iw0 = 1.0 / v0.clip.w
+    let iw1 = 1.0 / v1.clip.w
+    let iw2 = 1.0 / v2.clip.w
+    let sx0 = (v0.clip.x * iw0 * 0.5 + 0.5) * w_f
+    let sy0 = (0.5 - v0.clip.y * iw0 * 0.5) * h_f
+    let sz0 = v0.clip.z * iw0
+    let sx1 = (v1.clip.x * iw1 * 0.5 + 0.5) * w_f
+    let sy1 = (0.5 - v1.clip.y * iw1 * 0.5) * h_f
+    let sz1 = v1.clip.z * iw1
+    let sx2 = (v2.clip.x * iw2 * 0.5 + 0.5) * w_f
+    let sy2 = (0.5 - v2.clip.y * iw2 * 0.5) * h_f
+    let sz2 = v2.clip.z * iw2
+    if !std.f32.is_finite(sx0) || !std.f32.is_finite(sy0) || !std.f32.is_finite(sz0) ||
+       !std.f32.is_finite(sx1) || !std.f32.is_finite(sy1) || !std.f32.is_finite(sz1) ||
+       !std.f32.is_finite(sx2) || !std.f32.is_finite(sy2) || !std.f32.is_finite(sz2) {
+        return false
+    }
+
+    // Front-face CCW in NDC becomes negative signed area in Y-down screen coords.
+    // Negative-scale node transforms flip winding per glTF 2.0 section 3.7.4.
+    let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+    if area.abs() < 1.0e-5 { return false }
+    let is_back = if flip_winding { area < 0.0 } else { area > 0.0 }
+    if is_back && !mat.double_sided {
+        return false
+    }
+    let inv_area = 1.0 / area
+
+    let min_xf = std.f32.min(sx0, std.f32.min(sx1, sx2))
+    let max_xf = std.f32.max(sx0, std.f32.max(sx1, sx2))
+    let min_yf = std.f32.min(sy0, std.f32.min(sy1, sy2))
+    let max_yf = std.f32.max(sy0, std.f32.max(sy1, sy2))
+    let wf_clamp = fb.w.to_f32()
+    let hf_clamp = fb.h.to_f32()
+    if max_xf < 0.0 || min_xf >= wf_clamp || max_yf < 0.0 || min_yf >= hf_clamp {
+        return false
+    }
+    let x0 = std.num.max<i64>(std.f32.floor(std.f32.max(min_xf, 0.0)).to_i64(), 0)
+    let x1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_xf, wf_clamp)).to_i64(), fb.w.to_i64() - 1)
+    let y0 = std.num.max<i64>(std.f32.floor(std.f32.max(min_yf, 0.0)).to_i64(), 0)
+    let y1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_yf, hf_clamp)).to_i64(), fb.h.to_i64() - 1)
+    if x0 > x1 || y0 > y1 { return false }
+
+    // Triangle-constant cotangent frame gradients using the normal map's resolved UV set & transform
+    let dpdx = v1.world.sub(v0.world)
+    let dpdy = v2.world.sub(v0.world)
+    let nuv0 = resolve_norm_uv(mat, v0.uv0, v0.uv1)
+    let nuv1 = resolve_norm_uv(mat, v1.uv0, v1.uv1)
+    let nuv2 = resolve_norm_uv(mat, v2.uv0, v2.uv1)
+    let duvdx: [f32; 2] = [nuv1[0] - nuv0[0], nuv1[1] - nuv0[1]]
+    let duvdy: [f32; 2] = [nuv2[0] - nuv0[0], nuv2[1] - nuv0[1]]
+
+    let iw_stride = fb.w.to_u64()
+    for py in y0..(y1 + 1) {
+        let pcy = py.to_f32() + 0.5
+        let row_off = py.to_u64() * iw_stride
+        for px in x0..(x1 + 1) {
+            let pcx = px.to_f32() + 0.5
+            let l0 = ((sx2 - sx1) * (pcy - sy1) - (sy2 - sy1) * (pcx - sx1)) * inv_area
+            let l1 = ((sx0 - sx2) * (pcy - sy2) - (sy0 - sy2) * (pcx - sx2)) * inv_area
+            let l2 = 1.0 - l0 - l1
+            if l0 < -1.0e-5 || l1 < -1.0e-5 || l2 < -1.0e-5 { continue }
+            let z = sz0 * l0 + sz1 * l1 + sz2 * l2
+            if z < 0.0 || z > 1.0 { continue }
+            let di = row_off + px.to_u64()
+            if z >= fb.depth[di] { continue }
+
+            let w_interp = iw0 * l0 + iw1 * l1 + iw2 * l2
+            if w_interp <= 1.0e-8 { continue }
+            let inv_wi = 1.0 / w_interp
+            let b0 = l0 * iw0 * inv_wi
+            let b1 = l1 * iw1 * inv_wi
+            let b2 = l2 * iw2 * inv_wi
+
+            let wp = v0.world.scale(b0).add(v1.world.scale(b1)).add(v2.world.scale(b2))
+            let np = v0.normal.scale(b0).add(v1.normal.scale(b1)).add(v2.normal.scale(b2))
+            let tp = v0.tangent.scale(b0).add(v1.tangent.scale(b1)).add(v2.tangent.scale(b2))
+            let uv0: [f32; 2] = [
+                v0.uv0[0] * b0 + v1.uv0[0] * b1 + v2.uv0[0] * b2,
+                v0.uv0[1] * b0 + v1.uv0[1] * b1 + v2.uv0[1] * b2,
+            ]
+            let uv1: [f32; 2] = [
+                v0.uv1[0] * b0 + v1.uv1[0] * b1 + v2.uv1[0] * b2,
+                v0.uv1[1] * b0 + v1.uv1[1] * b1 + v2.uv1[1] * b2,
+            ]
+            let col: [f32; 4] = [
+                v0.color[0] * b0 + v1.color[0] * b1 + v2.color[0] * b2,
+                v0.color[1] * b0 + v1.color[1] * b1 + v2.color[1] * b2,
+                v0.color[2] * b0 + v1.color[2] * b1 + v2.color[2] * b2,
+                v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
+            ]
+            let (keep, rgba) = shade_fragment(
+                scene, atlas, srgb_lut, mat, config, eye, wp, np, tp, has_tangent, flip_winding,
+                uv0, uv1, col, is_back, dpdx, dpdy, duvdx, duvdy,
+            )
+            if !keep { continue }
+            let pi = di * 4
+            if write_depth {
+                fb.depth[di] = z
+                fb.pixels[pi] = rgba[0]
+                fb.pixels[pi + 1] = rgba[1]
+                fb.pixels[pi + 2] = rgba[2]
+                fb.pixels[pi + 3] = rgba[3]
+            } else {
+                // Linear-space Porter-Duff source-over composite with proper rounding
+                let sa = rgba[3].to_f32() / 255.0
+                let da = fb.pixels[pi + 3].to_f32() / 255.0
+                let out_a = sa + da * (1.0 - sa)
+                if out_a > 1.0e-5 {
+                    let sr = srgb_lut[rgba[0].to_u64()]
+                    let sg = srgb_lut[rgba[1].to_u64()]
+                    let sb = srgb_lut[rgba[2].to_u64()]
+                    let dr = srgb_lut[fb.pixels[pi].to_u64()]
+                    let dg = srgb_lut[fb.pixels[pi + 1].to_u64()]
+                    let db = srgb_lut[fb.pixels[pi + 2].to_u64()]
+                    let oma = da * (1.0 - sa)
+                    let inv_oa = 1.0 / out_a
+                    fb.pixels[pi] = to_u8_color(linear_to_srgb((sr * sa + dr * oma) * inv_oa))
+                    fb.pixels[pi + 1] = to_u8_color(linear_to_srgb((sg * sa + dg * oma) * inv_oa))
+                    fb.pixels[pi + 2] = to_u8_color(linear_to_srgb((sb * sa + db * oma) * inv_oa))
+                    fb.pixels[pi + 3] = to_u8_color(out_a)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn transform_vertex(
+    prim: LoadedPrim,
+    vi: u64,
+    wm: math.Mat4,
+    nmat: math.Mat3,
+    vp: math.Mat4,
+    joint_mats: [math.Mat4],
+    is_skinned: bool,
+) -> Vertex {
+    let p_local = math.Vec3.new(prim.positions[vi][0], prim.positions[vi][1], prim.positions[vi][2])
+    let n_local = if vi < prim.normals.len() {
+        math.Vec3.new(prim.normals[vi][0], prim.normals[vi][1], prim.normals[vi][2])
+    } else {
+        math.Vec3.Y
+    }
+    let t_local = if vi < prim.tangents.len() {
+        math.Vec4.new(prim.tangents[vi][0], prim.tangents[vi][1], prim.tangents[vi][2], prim.tangents[vi][3])
+    } else {
+        math.Vec4.ZERO
+    }
+    let world_p: math.Vec3 = math.Vec3.ZERO
+    let world_n: math.Vec3 = n_local
+    let world_t: math.Vec4 = t_local
+    if is_skinned && vi < prim.joints.len() && vi < prim.weights.len() && joint_mats.len() > 0 {
+        let skin_m = compute_skin_matrix(prim.joints[vi], prim.weights[vi], joint_mats)
+        world_p = skin_m.transform_point3(p_local)
+        let sm3 = math.Mat3.from_mat4(skin_m)
+        let snm = match sm3.try_inverse() {
+            .Some(inv) => inv.transpose(),
+            .None => sm3,
+        }
+        world_n = snm.mul_vec3(n_local)
+        if vi < prim.tangents.len() {
+            let wt3 = sm3.mul_vec3(math.Vec3.new(t_local.x, t_local.y, t_local.z))
+            world_t = math.Vec4.new(wt3.x, wt3.y, wt3.z, t_local.w)
+        }
+    } else {
+        world_p = wm.transform_point3(p_local)
+        world_n = nmat.mul_vec3(n_local)
+        if vi < prim.tangents.len() {
+            let wt3 = wm.transform_vector3(math.Vec3.new(t_local.x, t_local.y, t_local.z))
+            world_t = math.Vec4.new(wt3.x, wt3.y, wt3.z, t_local.w)
+        }
+    }
+    let clip = vp.mul_vec4(world_p.extend(1.0))
+    let uv0: [f32; 2] = if vi < prim.uv0.len() { prim.uv0[vi] } else { [0.0f32, 0.0f32] }
+    let uv1: [f32; 2] = if vi < prim.uv1.len() { prim.uv1[vi] } else { uv0 }
+    let color: [f32; 4] = if vi < prim.colors.len() { prim.colors[vi] } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    Vertex {
+        clip,
+        world: world_p,
+        normal: world_n,
+        tangent: world_t,
+        uv0,
+        uv1,
+        color,
+    }
+}
+
+priv fn valid_camera(cam: Camera) -> bool {
+    if !cam.eye.is_finite() || !cam.target.is_finite() || !cam.up.is_finite() { return false }
+    if !std.f32.is_finite(cam.yfov) || !(cam.yfov > 0.01) || !(cam.yfov < std.f32.PI - 0.01) { return false }
+    if !std.f32.is_finite(cam.znear) || !std.f32.is_finite(cam.zfar) || !(cam.znear > 0.0) || !(cam.zfar > cam.znear) { return false }
+    if cam.target.sub(cam.eye).length_sq() < 1.0e-12 { return false }
+    if cam.up.length_sq() < 1.0e-12 { return false }
+    true
+}
+
+pub fn render_scene(scene: LoadedScene, cam: Camera, config: RenderConfig, mut fb: Framebuffer) {
+    render_scene_with_atlas(scene, scene.tex_atlas.view_of(), cam, config, mut fb)
+}
+
+pub fn render_scene_with_atlas(scene: LoadedScene, atlas: [u8], cam: Camera, config: RenderConfig, mut fb: Framebuffer) {
+    fb.clear(config.bg_rgba)
+    if !valid_camera(cam) || fb.w == 0 || fb.h == 0 {
+        fb.stats = RenderStats {
+            mesh_count: scene.meshes.len(),
+            tri_count: scene.tri_count,
+            drawn_tris: 0,
+            culled_tris: 0,
+            tex_count: scene.tex_decoded,
+            tex_skipped: scene.tex_skipped,
+            anim_count: scene.anims.len(),
+            anim_duration: scene.anim_duration,
+        }
+        return
+    }
+    let srgb_lut = new_srgb_lut()
+    let aspect = fb.w.to_f32() / fb.h.to_f32()
+    let view = math.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+    let proj = math.Mat4.perspective_rh_zo(cam.yfov, aspect, cam.znear, cam.zfar)
+    let vp = proj.mul(view)
+    let (worlds, vis) = evaluate_world_matrices_and_vis(scene, config.anim_index, config.time_sec)
+    let clip_eps = std.f32.max(cam.znear * 0.1, 1.0e-4)
+
+    let drawn: u64 = 0
+    let culled: u64 = 0
+    let blends: Vec<BlendTri> = []
+
+    for ni in 0..scene.nodes.len() {
+        if !vis[ni] { continue }
+        let node = scene.nodes[ni]
+        let mi = match node.mesh {
+            .Some(m) => m,
+            .None => continue,
+        }
+        if mi >= scene.meshes.len() { continue }
+        let wm = worlds[ni]
+        let m3 = math.Mat3.from_mat4(wm)
+        let nmat = match m3.try_inverse() {
+            .Some(inv) => inv.transpose(),
+            .None => m3,
+        }
+        let is_skinned = node.skin is .Some(_)
+        let flip_winding = if is_skinned { false } else { m3.determinant() < 0.0 }
+        let joint_mats: Vec<math.Mat4> = match node.skin {
+            .Some(si) => evaluate_joint_matrices(scene, worlds.view_of(), si),
+            .None => [],
+        }
+
+        for prim in scene.meshes[mi].prims {
+            let mat = match prim.material {
+                .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
+                .None => default_mat(),
+            }
+            let has_tangent = prim.tangents.len() == prim.positions.len() && prim.tangents.len() > 0
+            let is_blend = match mat.alpha_mode { .Blend => true, _ => false }
+            let np = prim.positions.len()
+            let verts: Vec<Vertex> = Vec.with_capacity<Vertex>(np)
+            for vi in 0..np {
+                verts.push(transform_vertex(prim, vi, wm, nmat, vp, joint_mats.view_of(), is_skinned))
+            }
+            let ntri = prim.indices.len() / 3
+            for ti in 0..ntri {
+                let i0 = prim.indices[ti * 3].to_u64()
+                let i1 = prim.indices[ti * 3 + 1].to_u64()
+                let i2 = prim.indices[ti * 3 + 2].to_u64()
+                if i0 >= np || i1 >= np || i2 >= np {
+                    culled = culled + 1
+                    continue
+                }
+                let a = verts[i0]
+                let b = verts[i1]
+                let c = verts[i2]
+                // Fast path: unclipped triangles skip Sutherland-Hodgman completely (0 alloc)
+                let all_in = a.clip.z >= 0.0 && b.clip.z >= 0.0 && c.clip.z >= 0.0 &&
+                             a.clip.w >= clip_eps && b.clip.w >= clip_eps && c.clip.w >= clip_eps
+                if all_in {
+                    if is_blend {
+                        let cz = (a.clip.w + b.clip.w + c.clip.w) / 3.0
+                        blends.push(BlendTri {
+                            sort_z: cz,
+                            v0: a.clone(),
+                            v1: b.clone(),
+                            v2: c.clone(),
+                            mat_idx: prim.material,
+                            has_tangent,
+                            flip_winding,
+                        })
+                    } else {
+                        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), mat, config, cam.eye, a, b, c, has_tangent, flip_winding, true) {
+                            drawn = drawn + 1
+                        } else {
+                            culled = culled + 1
+                        }
+                    }
+                    continue
+                }
+                let all_out_z = a.clip.z < 0.0 && b.clip.z < 0.0 && c.clip.z < 0.0
+                let all_out_w = a.clip.w < clip_eps && b.clip.w < clip_eps && c.clip.w < clip_eps
+                if all_out_z || all_out_w {
+                    culled = culled + 1
+                    continue
+                }
+                let clipped = clip_near(a, b, c, clip_eps)
+                if clipped.len() < 3 {
+                    culled = culled + 1
+                    continue
+                }
+                let tris = clipped.len() - 2
+                for k in 0..tris {
+                    let cv0 = clipped[0]
+                    let cv1 = clipped[k + 1]
+                    let cv2 = clipped[k + 2]
+                    if is_blend {
+                        let cz = (cv0.clip.w + cv1.clip.w + cv2.clip.w) / 3.0
+                        blends.push(BlendTri {
+                            sort_z: cz,
+                            v0: cv0.clone(),
+                            v1: cv1.clone(),
+                            v2: cv2.clone(),
+                            mat_idx: prim.material,
+                            has_tangent,
+                            flip_winding,
+                        })
+                    } else {
+                        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), mat, config, cam.eye, cv0, cv1, cv2, has_tangent, flip_winding, true) {
+                            drawn = drawn + 1
+                        } else {
+                            culled = culled + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Back-to-front NaN-safe sort for alpha-blended triangles
+    if blends.len() > 1 {
+        blends.sort_by({ a: BlendTri, b: BlendTri =>
+            let af = std.f32.is_finite(a.sort_z)
+            let bf = std.f32.is_finite(b.sort_z)
+            if !af && !bf {
+                std.Ordering.Equal
+            } else if !af {
+                std.Ordering.Greater
+            } else if !bf {
+                std.Ordering.Less
+            } else if a.sort_z > b.sort_z {
+                std.Ordering.Less
+            } else if a.sort_z < b.sort_z {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        })
+    }
+    for bt in blends {
+        let bmat = match bt.mat_idx {
+            .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
+            .None => default_mat(),
+        }
+        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), bmat, config, cam.eye, bt.v0, bt.v1, bt.v2, bt.has_tangent, bt.flip_winding, false) {
+            drawn = drawn + 1
+        } else {
+            culled = culled + 1
+        }
+    }
+
+    fb.stats = RenderStats {
+        mesh_count: scene.meshes.len(),
+        tri_count: scene.tri_count,
+        drawn_tris: drawn,
+        culled_tris: culled,
+        tex_count: scene.tex_decoded,
+        tex_skipped: scene.tex_skipped,
+        anim_count: scene.anims.len(),
+        anim_duration: scene.anim_duration,
+    }
+}

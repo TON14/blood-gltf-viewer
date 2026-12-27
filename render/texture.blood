@@ -1,0 +1,216 @@
+namespace gltf_render
+
+pub const WRAP_REPEAT: u64 = 10497
+pub const WRAP_CLAMP_TO_EDGE: u64 = 33071
+pub const WRAP_MIRRORED_REPEAT: u64 = 33648
+
+@derive(Copy)
+pub struct TexSpan {
+    pub offset: u64
+    pub w: u32
+    pub h: u32
+}
+
+pub struct Tex2D {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+pub struct SamplerState {
+    pub wrap_s: u64
+    pub wrap_t: u64
+    pub nearest: bool
+}
+
+pub fn SamplerState.default() -> SamplerState {
+    SamplerState {
+        wrap_s: WRAP_REPEAT,
+        wrap_t: WRAP_REPEAT,
+        nearest: false,
+    }
+}
+
+pub fn is_nearest_filter(code: Option<u64>) -> bool {
+    match code {
+        .Some(9728) => true,
+        .Some(9984) => true,
+        .Some(9986) => true,
+        _ => false,
+    }
+}
+
+/// Overflow-free check that `w * h * 4` fits inside `avail` bytes (`w > 0 && h > 0`).
+pub fn checked_rgba_fits(w: u32, h: u32, avail: u64) -> bool {
+    if w == 0 || h == 0 { return false }
+    (avail / 4) / w.to_u64() >= h.to_u64()
+}
+
+pub fn decode_texture(bytes: [u8]) -> Tex2D fails { Error } {
+    let img = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        e => fail Error.new("image decode failed: ${e}")
+    }
+    if !checked_rgba_fits(img.w, img.h, img.pixels.len()) {
+        fail Error.new("decoded image dimensions invalid or pixel buffer too short")
+    }
+    Tex2D { w: img.w, h: img.h, pixels: move img.pixels }
+}
+
+pub fn srgb_to_linear(c_in: f32) -> f32 {
+    let c = std.f32.clamp(c_in, 0.0, 1.0)
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn new_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity<f32>(256)
+    let inv = 1.0 / 255.0
+    for i in 0..256 {
+        lut.push(srgb_to_linear(i.to_f32() * inv))
+    }
+    lut
+}
+
+pub fn srgb_to_linear_lut(c_in: f32, lut: [f32]) -> f32 {
+    if !std.f32.is_finite(c_in) || lut.len() < 256 { return 0.0 }
+    let idx = std.f32.clamp(c_in * 255.0 + 0.5, 0.0, 255.0).to_u64()
+    lut[idx]
+}
+
+pub fn linear_to_srgb(c_in: f32) -> f32 {
+    let c = std.f32.clamp(c_in, 0.0, 1.0)
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn aces_tonemap(x_in: f32) -> f32 {
+    let x = std.f32.max(x_in, 0.0)
+    let num = x * (2.51 * x + 0.03)
+    let den = x * (2.43 * x + 0.59) + 0.14
+    std.f32.clamp(num / den, 0.0, 1.0)
+}
+
+pub fn to_u8_color(c: f32) -> u8 {
+    if !std.f32.is_finite(c) { return 0 }
+    let v = std.f32.clamp(c * 255.0 + 0.5, 0.0, 255.0)
+    v.to_u8()
+}
+
+priv fn wrap_coord(t_in: f32, mode: u64) -> f32 {
+    if !std.f32.is_finite(t_in) { return 0.0 }
+    if mode == WRAP_CLAMP_TO_EDGE {
+        return std.f32.clamp(t_in, 0.0, 1.0)
+    }
+    if mode == WRAP_MIRRORED_REPEAT {
+        let p = std.f32.rem_euclid(t_in, 2.0)
+        return if p <= 1.0 { p } else { 2.0 - p }
+    }
+    std.f32.rem_euclid(t_in, 1.0)
+}
+
+priv fn fetch_pixel_at(pixels: [u8], base_off: u64, w: u32, x: u32, y: u32) -> [f32; 4] {
+    let idx = base_off + (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    let inv = 1.0 / 255.0
+    [
+        pixels[idx].to_f32() * inv,
+        pixels[idx + 1].to_f32() * inv,
+        pixels[idx + 2].to_f32() * inv,
+        pixels[idx + 3].to_f32() * inv,
+    ]
+}
+
+pub fn apply_uv_transform(uv: [f32; 2], mat3: Option<[f32; 9]>) -> [f32; 2] {
+    match mat3 {
+        .None => uv,
+        .Some(m) => [
+            m[0] * uv[0] + m[3] * uv[1] + m[6],
+            m[1] * uv[0] + m[4] * uv[1] + m[7],
+        ],
+    }
+}
+
+pub fn uv_transform_from_opt(tr: Option<gltf.TextureTransform>) -> Option<[f32; 9]> {
+    match tr {
+        .None => .None,
+        .Some(t) => {
+            let m = gltf.texture_transform_mat3(t)
+            .Some([
+                m[0].to_f32(), m[1].to_f32(), m[2].to_f32(),
+                m[3].to_f32(), m[4].to_f32(), m[5].to_f32(),
+                m[6].to_f32(), m[7].to_f32(), m[8].to_f32(),
+            ])
+        },
+    }
+}
+
+priv fn wrap_index(i: i64, size: u32, mode: u64) -> u32 {
+    let n = size.to_i64()
+    if n <= 1 { return 0 }
+    if mode == WRAP_CLAMP_TO_EDGE {
+        return std.num.clamp<i64>(i, 0, n - 1).to_u32()
+    }
+    if mode == WRAP_MIRRORED_REPEAT {
+        let two_n = n * 2
+        let m = ((i % two_n) + two_n) % two_n
+        let idx = if m < n { m } else { two_n - 1 - m }
+        return idx.to_u32()
+    }
+    let m = ((i % n) + n) % n
+    m.to_u32()
+}
+
+pub fn sample_rgba_span(atlas: [u8], span: TexSpan, sampler: SamplerState, u_in: f32, v_in: f32) -> [f32; 4] {
+    if span.offset > atlas.len() || !checked_rgba_fits(span.w, span.h, atlas.len() - span.offset) {
+        return [1.0, 1.0, 1.0, 1.0]
+    }
+    // Always wrap/clamp into [0, 1] before scaling by dimensions so huge finite UVs
+    // never overflow f32 -> i64 or produce NaN from Inf - Inf.
+    let u = wrap_coord(u_in, sampler.wrap_s)
+    let v = wrap_coord(v_in, sampler.wrap_t)
+    if sampler.nearest {
+        let max_x = (span.w - 1).to_f32()
+        let max_y = (span.h - 1).to_f32()
+        let ix = std.f32.clamp(u * span.w.to_f32(), 0.0, max_x).to_u32()
+        let iy = std.f32.clamp(v * span.h.to_f32(), 0.0, max_y).to_u32()
+        return fetch_pixel_at(atlas, span.offset, span.w, ix, iy)
+    }
+    let wf = span.w.to_f32()
+    let hf = span.h.to_f32()
+    let fx = std.f32.clamp(u * wf - 0.5, -1.0, wf + 1.0)
+    let fy = std.f32.clamp(v * hf - 0.5, -1.0, hf + 1.0)
+    let x0f = std.f32.floor(fx)
+    let y0f = std.f32.floor(fy)
+    let tx = fx - x0f
+    let ty = fy - y0f
+    let ix0 = x0f.to_i64()
+    let iy0 = y0f.to_i64()
+    let x0 = wrap_index(ix0, span.w, sampler.wrap_s)
+    let x1 = wrap_index(ix0 + 1, span.w, sampler.wrap_s)
+    let y0 = wrap_index(iy0, span.h, sampler.wrap_t)
+    let y1 = wrap_index(iy0 + 1, span.h, sampler.wrap_t)
+    let c00 = fetch_pixel_at(atlas, span.offset, span.w, x0, y0)
+    let c10 = fetch_pixel_at(atlas, span.offset, span.w, x1, y0)
+    let c01 = fetch_pixel_at(atlas, span.offset, span.w, x0, y1)
+    let c11 = fetch_pixel_at(atlas, span.offset, span.w, x1, y1)
+    let wx0 = 1.0 - tx
+    let wy0 = 1.0 - ty
+    [
+        (c00[0] * wx0 + c10[0] * tx) * wy0 + (c01[0] * wx0 + c11[0] * tx) * ty,
+        (c00[1] * wx0 + c10[1] * tx) * wy0 + (c01[1] * wx0 + c11[1] * tx) * ty,
+        (c00[2] * wx0 + c10[2] * tx) * wy0 + (c01[2] * wx0 + c11[2] * tx) * ty,
+        (c00[3] * wx0 + c10[3] * tx) * wy0 + (c01[3] * wx0 + c11[3] * tx) * ty,
+    ]
+}
+
+pub fn sample_rgba(tex: Tex2D, sampler: SamplerState, u_in: f32, v_in: f32) -> [f32; 4] {
+    sample_rgba_span(tex.pixels.view_of(), TexSpan { offset: 0, w: tex.w, h: tex.h }, sampler, u_in, v_in)
+}
