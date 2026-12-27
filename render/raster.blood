@@ -149,6 +149,8 @@ priv fn resolve_norm_uv(mat: LoadedMat, uv0: [f32; 2], uv1: [f32; 2]) -> [f32; 2
 priv fn shade_fragment(
     scene: LoadedScene,
     atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
     srgb_lut: [f32],
     mat: LoadedMat,
     config: RenderConfig,
@@ -330,24 +332,38 @@ priv fn shade_fragment(
         }
     }
 
-    // Hemisphere ambient diffuse + analytic sky/ground reflection bounce for metals
-    let hemi = n.y * 0.5 + 0.5
-    let amb_r = (0.14 + 0.36 * hemi) * config.ambient_strength * ao
-    let amb_g = (0.13 + 0.38 * hemi) * config.ambient_strength * ao
-    let amb_b = (0.12 + 0.44 * hemi) * config.ambient_strength * ao
-    let r_dir = n.scale(2.0 * n.dot(v)).sub(v)
-    let r_hemi = std.f32.clamp(r_dir.y * 0.5 + 0.5, 0.0, 1.0)
-    let env_r = (0.16 + 0.55 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
-    let env_g = (0.16 + 0.58 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
-    let env_b = (0.18 + 0.66 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
-    let mv_1 = 1.0 - n_dot_v
-    let fres_v = mv_1 * mv_1 * mv_1 * mv_1 * mv_1
-    let fr_v = f0_r + (std.f32.max(1.0 - roughness, f0_r) - f0_r) * fres_v
-    let fg_v = f0_g + (std.f32.max(1.0 - roughness, f0_g) - f0_g) * fres_v
-    let fb_v = f0_b + (std.f32.max(1.0 - roughness, f0_b) - f0_b) * fres_v
-    col_r = col_r + diff_r * amb_r + env_r * fr_v
-    col_g = col_g + diff_g * amb_g + env_g * fg_v
-    col_b = col_b + diff_b * amb_b + env_b * fb_v
+    // Environment diffuse + specular: SH9 + trilinear prefiltered IBL when provided, else analytic fallback
+    match ibl {
+        .Some(env) => {
+            let sh_irr = hdr.eval_sh9(env.sh, n)
+            let r_dir = n.scale(2.0 * n.dot(v)).sub(v)
+            let pref = sample_prefiltered_trilinear(env.prefiltered, r_dir, roughness)
+            let env_brdf = env_brdf_approx([f0_r, f0_g, f0_b], roughness, n_dot_v)
+            let ibl_s = ao * ibl_intensity
+            col_r = col_r + diff_r * sh_irr[0] * ibl_s + pref[0] * env_brdf[0] * ibl_s
+            col_g = col_g + diff_g * sh_irr[1] * ibl_s + pref[1] * env_brdf[1] * ibl_s
+            col_b = col_b + diff_b * sh_irr[2] * ibl_s + pref[2] * env_brdf[2] * ibl_s
+        },
+        .None => {
+            let hemi = n.y * 0.5 + 0.5
+            let amb_r = (0.14 + 0.36 * hemi) * config.ambient_strength * ao
+            let amb_g = (0.13 + 0.38 * hemi) * config.ambient_strength * ao
+            let amb_b = (0.12 + 0.44 * hemi) * config.ambient_strength * ao
+            let r_dir = n.scale(2.0 * n.dot(v)).sub(v)
+            let r_hemi = std.f32.clamp(r_dir.y * 0.5 + 0.5, 0.0, 1.0)
+            let env_r = (0.16 + 0.55 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+            let env_g = (0.16 + 0.58 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+            let env_b = (0.18 + 0.66 * r_hemi) * config.ambient_strength * ao * (1.0 - roughness * 0.6)
+            let mv_1 = 1.0 - n_dot_v
+            let fres_v = mv_1 * mv_1 * mv_1 * mv_1 * mv_1
+            let fr_v = f0_r + (std.f32.max(1.0 - roughness, f0_r) - f0_r) * fres_v
+            let fg_v = f0_g + (std.f32.max(1.0 - roughness, f0_g) - f0_g) * fres_v
+            let fb_v = f0_b + (std.f32.max(1.0 - roughness, f0_b) - f0_b) * fres_v
+            col_r = col_r + diff_r * amb_r + env_r * fr_v
+            col_g = col_g + diff_g * amb_g + env_g * fg_v
+            col_b = col_b + diff_b * amb_b + env_b * fb_v
+        },
+    }
 
     // Emissive
     let em_r = mat.emissive_factor[0]
@@ -382,6 +398,8 @@ priv fn rasterize_tri(
     mut fb: Framebuffer,
     scene: LoadedScene,
     atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
     srgb_lut: [f32],
     mat: LoadedMat,
     config: RenderConfig,
@@ -488,7 +506,7 @@ priv fn rasterize_tri(
                 v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
             ]
             let (keep, rgba) = shade_fragment(
-                scene, atlas, srgb_lut, mat, config, eye, wp, np, tp, has_tangent, flip_winding,
+                scene, atlas, ibl, ibl_intensity, srgb_lut, mat, config, eye, wp, np, tp, has_tangent, flip_winding,
                 uv0, uv1, col, is_back, dpdx, dpdy, duvdx, duvdy,
             )
             if !keep { continue }
@@ -597,6 +615,19 @@ pub fn render_scene(scene: LoadedScene, cam: Camera, config: RenderConfig, mut f
 }
 
 pub fn render_scene_with_atlas(scene: LoadedScene, atlas: [u8], cam: Camera, config: RenderConfig, mut fb: Framebuffer) {
+    render_scene_with_atlas_ibl(scene, atlas, .None, 1.0, cam, config, mut fb)
+}
+
+pub fn render_scene_with_atlas_ibl(
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
+    cam: Camera,
+    config: RenderConfig,
+    mut fb: Framebuffer,
+) {
+    let eff_ibl_intensity = if std.f32.is_finite(ibl_intensity) { std.f32.max(ibl_intensity, 0.0) } else { 1.0 }
     fb.clear(config.bg_rgba)
     if !valid_camera(cam) || fb.w == 0 || fb.h == 0 {
         fb.stats = RenderStats {
@@ -684,7 +715,7 @@ pub fn render_scene_with_atlas(scene: LoadedScene, atlas: [u8], cam: Camera, con
                             flip_winding,
                         })
                     } else {
-                        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), mat, config, cam.eye, a, b, c, has_tangent, flip_winding, true) {
+                        if rasterize_tri(mut fb, scene, atlas, ibl, eff_ibl_intensity, srgb_lut.view_of(), mat, config, cam.eye, a, b, c, has_tangent, flip_winding, true) {
                             drawn = drawn + 1
                         } else {
                             culled = culled + 1
@@ -720,7 +751,7 @@ pub fn render_scene_with_atlas(scene: LoadedScene, atlas: [u8], cam: Camera, con
                             flip_winding,
                         })
                     } else {
-                        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), mat, config, cam.eye, cv0, cv1, cv2, has_tangent, flip_winding, true) {
+                        if rasterize_tri(mut fb, scene, atlas, ibl, eff_ibl_intensity, srgb_lut.view_of(), mat, config, cam.eye, cv0, cv1, cv2, has_tangent, flip_winding, true) {
                             drawn = drawn + 1
                         } else {
                             culled = culled + 1
@@ -756,7 +787,7 @@ pub fn render_scene_with_atlas(scene: LoadedScene, atlas: [u8], cam: Camera, con
             .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
             .None => default_mat(),
         }
-        if rasterize_tri(mut fb, scene, atlas, srgb_lut.view_of(), bmat, config, cam.eye, bt.v0, bt.v1, bt.v2, bt.has_tangent, bt.flip_winding, false) {
+        if rasterize_tri(mut fb, scene, atlas, ibl, eff_ibl_intensity, srgb_lut.view_of(), bmat, config, cam.eye, bt.v0, bt.v1, bt.v2, bt.has_tangent, bt.flip_winding, false) {
             drawn = drawn + 1
         } else {
             culled = culled + 1

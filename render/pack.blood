@@ -527,6 +527,26 @@ pub fn render_packed(packed: [u8], cam: Camera, config: RenderConfig, mut fb: Fr
     render_scene_with_atlas(scene, atlas, cam, config, mut fb)
 }
 
+/// Renders a packed `BSVN` v1 scene with an optional `BIBL` v1 IBL environment.
+/// Passing an empty `ibl_bytes` slice falls back to analytic hemisphere/environment lighting.
+pub fn render_packed_with_ibl(
+    packed: [u8],
+    ibl_bytes: [u8],
+    cam: Camera,
+    config: RenderConfig,
+    ibl_intensity: f32,
+    mut fb: Framebuffer,
+) fails { Error } {
+    let (scene, atlas_off, atlas_len) = unpack_scene_meta(packed)?
+    let atlas = packed[atlas_off..(atlas_off + atlas_len)]
+    let ibl_opt: Option<IblEnv> = if ibl_bytes.len() == 0 {
+        .None
+    } else {
+        .Some(unpack_ibl(ibl_bytes)?)
+    }
+    render_scene_with_atlas_ibl(scene, atlas, ibl_opt, ibl_intensity, cam, config, mut fb)
+}
+
 /// Reads only the fixed-size BSVN header (`>= 61` bytes) without unpacking geometry.
 /// Returns `(has_bounds, blo, bhi, tri_count, tex_decoded, tex_skipped, anim_duration)`.
 pub fn packed_bounds(packed: [u8]) -> (bool, math.Vec3, math.Vec3, u64, u64, u64, f32) fails { Error } {

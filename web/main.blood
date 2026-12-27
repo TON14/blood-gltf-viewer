@@ -109,12 +109,34 @@ pub fn viewer_default_camera(
     }
 }
 
-/// Renders one frame from `packed` into `out_rgba` (`w * h * 4` bytes).
-/// `params`: `[ex, ey, ez, tx, ty, tz, yfov, znear, zfar, time_sec, anim_idx(-1=none), unlit(0/1), bg_r, bg_g, bg_b, bg_a]`.
-/// `out_stats`: `[mesh_count, tri_count, drawn_tris, culled_tris, tex_count, anim_count, anim_duration]`.
-@export("viewer_render_packed")
-pub fn viewer_render_packed(
+priv fn wasm_hdr_limits() -> hdr.Limits {
+    hdr.Limits {
+        max_dim: 8192,
+        max_pixels: 8388608, // 8 MP (~96 MiB float32 RGB)
+        max_header_bytes: 65536,
+    }
+}
+
+/// Bakes a Radiance `.hdr` file into flat `BIBL` v1 IBL environment bytes (`64x64`, 5 mips, 32 samples).
+/// Returns: `>0` = bytes written, `<0` = `-needed_bytes` (resize `out_buf` and retry), `0` = error (UTF-8 written to `err_buf`).
+@export("viewer_bake_hdr")
+pub fn viewer_bake_hdr(hdr_bytes: [u8], mut out_buf: [u8], mut err_buf: [u8]) -> i64 {
+    let res = try {
+        let env = gltf_render.bake_ibl_with_limits(hdr_bytes, 64, 64, 5, 32, wasm_hdr_limits())?
+        gltf_render.pack_ibl(env)
+    }
+    match res {
+        .Ok(packed) => pack_into(packed.view_of(), mut out_buf),
+        .Err(e) => {
+            let _ = write_err(mut err_buf, e.message)
+            0
+        },
+    }
+}
+
+priv fn render_packed_common(
     packed: [u8],
+    ibl_bytes: [u8],
     w: u32,
     h: u32,
     params: [f32],
@@ -141,6 +163,15 @@ pub fn viewer_render_packed(
             return -1
         }
     }
+    let ibl_intensity: f32 = if params.len() >= 17 {
+        if !std.f32.is_finite(params[16]) || params[16] < 0.0 {
+            let _ = write_err(mut err_buf, "invalid ibl_intensity parameter")
+            return -1
+        }
+        params[16]
+    } else {
+        1.0
+    }
     let cam = gltf_render.Camera {
         eye: math.Vec3.new(params[0], params[1], params[2]),
         target: math.Vec3.new(params[3], params[4], params[5]),
@@ -166,7 +197,11 @@ pub fn viewer_render_packed(
     }
     let res = try {
         let fb = gltf_render.Framebuffer.new(w, h)?
-        gltf_render.render_packed(packed, cam, config, mut fb)?
+        if ibl_bytes.len() == 0 {
+            gltf_render.render_packed(packed, cam, config, mut fb)?
+        } else {
+            gltf_render.render_packed_with_ibl(packed, ibl_bytes, cam, config, ibl_intensity, mut fb)?
+        }
         fb
     }
     match res {
@@ -186,4 +221,36 @@ pub fn viewer_render_packed(
             -2
         },
     }
+}
+
+/// Renders one frame from `packed` into `out_rgba` (`w * h * 4` bytes).
+/// `params`: `[ex, ey, ez, tx, ty, tz, yfov, znear, zfar, time_sec, anim_idx(-1=none), unlit(0/1), bg_r, bg_g, bg_b, bg_a]`.
+/// `out_stats`: `[mesh_count, tri_count, drawn_tris, culled_tris, tex_count, anim_count, anim_duration]`.
+@export("viewer_render_packed")
+pub fn viewer_render_packed(
+    packed: [u8],
+    w: u32,
+    h: u32,
+    params: [f32],
+    mut out_rgba: [u8],
+    mut out_stats: [f64],
+    mut err_buf: [u8],
+) -> i32 {
+    render_packed_common(packed, [], w, h, params, mut out_rgba, mut out_stats, mut err_buf)
+}
+
+/// Renders one frame from `packed` using optional `BIBL` v1 `ibl_bytes` (empty = analytic fallback).
+/// `params`: same 16 floats as `viewer_render_packed`, with optional 17th float `ibl_intensity` (default `1.0`).
+@export("viewer_render_packed_ibl")
+pub fn viewer_render_packed_ibl(
+    packed: [u8],
+    ibl_bytes: [u8],
+    w: u32,
+    h: u32,
+    params: [f32],
+    mut out_rgba: [u8],
+    mut out_stats: [f64],
+    mut err_buf: [u8],
+) -> i32 {
+    render_packed_common(packed, ibl_bytes, w, h, params, mut out_rgba, mut out_stats, mut err_buf)
 }

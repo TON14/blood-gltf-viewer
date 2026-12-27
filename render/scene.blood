@@ -1,6 +1,6 @@
 namespace gltf_render
 
-priv const SUPPORTED_EXTENSIONS: [str; 7] = [
+priv const SUPPORTED_EXTENSIONS: [str; 8] = [
     "KHR_texture_transform",
     "KHR_node_visibility",
     "KHR_mesh_quantization",
@@ -8,6 +8,7 @@ priv const SUPPORTED_EXTENSIONS: [str; 7] = [
     "KHR_materials_emissive_strength",
     "KHR_meshopt_compression",
     "EXT_meshopt_compression",
+    "KHR_texture_basisu",
 ]
 
 @derive(Copy)
@@ -298,9 +299,12 @@ priv fn build_scene_inner(
 ) -> LoadedScene fails { Error } {
     let textures: Vec<LoadedTexture> = []
     for tex in doc.textures {
-        let img_idx = match tex.source {
+        let img_idx = match tex.basisu_source {
             .Some(i) => i,
-            .None => u64.MAX,
+            .None => match tex.source {
+                .Some(j) => j,
+                .None => u64.MAX,
+            },
         }
         let samp = match tex.sampler {
             .Some(si) => {
@@ -652,6 +656,107 @@ priv fn compute_scene_bounds(mut scene: LoadedScene) {
     scene.has_bounds = found
 }
 
+@derive(Copy)
+priv struct KtxPlan {
+    img_idx: u64
+    w: u32
+    h: u32
+    level_count: u32
+}
+
+priv fn collect_referenced_images(doc: gltf.Document) -> Vec<bool> {
+    let referenced = Vec.filled<bool>(doc.images.len(), false)
+    for tex in doc.textures {
+        let img_opt = match tex.basisu_source {
+            .Some(i) => Option<u64>.Some(i),
+            .None => tex.source,
+        }
+        match img_opt {
+            .Some(idx) => {
+                if idx < referenced.len() {
+                    referenced[idx] = true
+                }
+            },
+            .None => {},
+        }
+    }
+    referenced
+}
+
+priv fn checked_mip_rgba_bytes(w: u32, h: u32, level: u32) -> Option<u64> {
+    let lw = if level >= 32 { 1u64 } else { std.num.max<u32>(1, w >> level).to_u64() }
+    let lh = if h == 0 { 1u64 } else if level >= 32 { 1u64 } else { std.num.max<u32>(1, h >> level).to_u64() }
+    if lw > (u64.MAX / 4) / lh { .None } else { .Some(lw * lh * 4) }
+}
+
+priv fn estimate_ktx_atlas_bytes(plans: [KtxPlan], mip_bias: u32, limit: u64) -> Option<u64> {
+    let total: u64 = 0
+    for p in plans {
+        let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+        let lvl = std.num.min<u32>(mip_bias, max_l)
+        let sz = match checked_mip_rgba_bytes(p.w, p.h, lvl) {
+            .Some(n) => n,
+            .None => return .None,
+        }
+        if sz > limit || total > limit - sz {
+            return .None
+        }
+        total = total + sz
+    }
+    .Some(total)
+}
+
+priv fn select_ktx_mip_bias(plans: [KtxPlan], rem_budget: u64) -> u32 fails { Error } {
+    if plans.len() == 0 { return 0 }
+    let max_level_idx: u32 = 0
+    for p in plans {
+        let ml = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+        if ml > max_level_idx { max_level_idx = ml }
+    }
+    let bias: u32 = 0
+    while bias <= max_level_idx {
+        match estimate_ktx_atlas_bytes(plans, bias, rem_budget) {
+            .Some(_) => return bias,
+            .None => {
+                if bias == max_level_idx { break }
+                bias = bias + 1
+            },
+        }
+    }
+    fail Error.new("decoded texture atlas exceeds limit (${rem_budget} bytes remaining for KTX2 textures)")
+}
+
+priv fn store_decoded_at(
+    img_bytes: [u8],
+    img_idx: u64,
+    mip: u32,
+    ktx_limits: ktx.Limits,
+    max_atlas_bytes: u64,
+    mut atlas: Vec<u8>,
+    mut images: Vec<Option<TexSpan>>,
+    mut decoded: u64,
+    mut skipped: u64,
+) fails { Error } {
+    let res = try {
+        decode_texture_mip(img_bytes, mip, ktx_limits)?
+    }
+    match move res {
+        .Ok(t) => {
+            if t.pixels.len() > max_atlas_bytes || atlas.len() > max_atlas_bytes - t.pixels.len() {
+                fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)")
+            }
+            let offset = atlas.len()
+            atlas.append_move(move t.pixels)
+            images[img_idx] = Option<TexSpan>.Some(TexSpan { offset, w: t.w, h: t.h })
+            decoded = decoded + 1
+        },
+        .Err(_) => {
+            images[img_idx] = Option<TexSpan>.None
+            skipped = skipped + 1
+        },
+    }
+}
+
 priv fn push_decoded_image(
     img_bytes: [u8],
     max_atlas_bytes: u64,
@@ -696,22 +801,52 @@ pub fn load_glb_with_atlas_limit(bytes: [u8], limits: gltf.Limits, max_atlas_byt
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }
-    let images: Vec<Option<TexSpan>> = []
+    let ktx_limits = default_ktx_limits(max_atlas_bytes)
+    let referenced = collect_referenced_images(doc)
+    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
     let atlas: Vec<u8> = []
     let tex_decoded: u64 = 0
     let tex_skipped: u64 = 0
+    let ktx_plans: Vec<KtxPlan> = []
     for i in 0..doc.images.len() {
+        if !referenced[i] { continue }
         let resolved = try {
             gltf.resolve_image_in(doc, buffers.view_of(), i, limits)?
         }
         match move resolved {
             .Ok((_, img_bytes)) => {
-                push_decoded_image(img_bytes.view_of(), max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                if is_ktx2(img_bytes.view_of()) {
+                    let hdr_res = try { ktx2_header_mip_dims(img_bytes.view_of(), ktx_limits)? }
+                    match hdr_res {
+                        .Ok((w, h, levels)) => ktx_plans.push(KtxPlan { img_idx: i, w, h, level_count: levels }),
+                        .Err(_) => { tex_skipped = tex_skipped + 1 },
+                    }
+                } else {
+                    store_decoded_at(img_bytes.view_of(), i, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                }
             },
             .Err(_) => {
-                images.push(Option<TexSpan>.None)
                 tex_skipped = tex_skipped + 1
             },
+        }
+    }
+    if ktx_plans.len() > 0 {
+        let rem_budget = if atlas.len() <= max_atlas_bytes { max_atlas_bytes - atlas.len() } else { 0 }
+        let mip_bias = select_ktx_mip_bias(ktx_plans.view_of(), rem_budget)?
+        for p in ktx_plans {
+            let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+            let lvl = std.num.min<u32>(mip_bias, max_l)
+            let resolved = try {
+                gltf.resolve_image_in(doc, buffers.view_of(), p.img_idx, limits)?
+            }
+            match move resolved {
+                .Ok((_, img_bytes)) => {
+                    store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                },
+                .Err(_) => {
+                    tex_skipped = tex_skipped + 1
+                },
+            }
         }
     }
     build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?
@@ -737,22 +872,52 @@ pub fn load_gltf_with_atlas_limit(json_bytes: [u8], glb_bin: [u8], limits: gltf.
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }
-    let images: Vec<Option<TexSpan>> = []
+    let ktx_limits = default_ktx_limits(max_atlas_bytes)
+    let referenced = collect_referenced_images(doc)
+    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
     let atlas: Vec<u8> = []
     let tex_decoded: u64 = 0
     let tex_skipped: u64 = 0
+    let ktx_plans: Vec<KtxPlan> = []
     for i in 0..doc.images.len() {
+        if !referenced[i] { continue }
         let resolved = try {
             gltf.resolve_image_with(doc, buffers.view_of(), i, limits)?
         }
         match move resolved {
             .Ok((_, img_bytes)) => {
-                push_decoded_image(img_bytes.view_of(), max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                if is_ktx2(img_bytes.view_of()) {
+                    let hdr_res = try { ktx2_header_mip_dims(img_bytes.view_of(), ktx_limits)? }
+                    match hdr_res {
+                        .Ok((w, h, levels)) => ktx_plans.push(KtxPlan { img_idx: i, w, h, level_count: levels }),
+                        .Err(_) => { tex_skipped = tex_skipped + 1 },
+                    }
+                } else {
+                    store_decoded_at(img_bytes.view_of(), i, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                }
             },
             .Err(_) => {
-                images.push(Option<TexSpan>.None)
                 tex_skipped = tex_skipped + 1
             },
+        }
+    }
+    if ktx_plans.len() > 0 {
+        let rem_budget = if atlas.len() <= max_atlas_bytes { max_atlas_bytes - atlas.len() } else { 0 }
+        let mip_bias = select_ktx_mip_bias(ktx_plans.view_of(), rem_budget)?
+        for p in ktx_plans {
+            let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+            let lvl = std.num.min<u32>(mip_bias, max_l)
+            let resolved = try {
+                gltf.resolve_image_with(doc, buffers.view_of(), p.img_idx, limits)?
+            }
+            match move resolved {
+                .Ok((_, img_bytes)) => {
+                    store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                },
+                .Err(_) => {
+                    tex_skipped = tex_skipped + 1
+                },
+            }
         }
     }
     build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?

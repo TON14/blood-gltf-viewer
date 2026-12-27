@@ -1,0 +1,284 @@
+namespace gltf_render
+
+// Pure-Blood IBL baking, BIBL v1 binary serialization, trilinear cubemap sampling,
+// and analytic Karis/Lazarov split-sum BRDF approximation.
+
+priv const BIBL_MAGIC: u32 = 0x4C424942 // "BIBL" little-endian
+priv const BIBL_VERSION: u32 = 1
+priv const BIBL_HEADER_BYTES: u64 = 16 + 27 * 4 // 124 bytes
+priv const MAX_IBL_FACE_SIZE: u32 = 512
+priv const MAX_IBL_MIPS: u32 = 16
+priv const MAX_IBL_SAMPLES: u32 = 4096
+priv const MAX_IBL_BYTES: u64 = 67108864 // 64 MiB
+
+pub struct IblEnv {
+    pub sh: hdr.Sh9
+    pub prefiltered: hdr.PrefilteredEnv
+}
+
+priv fn mip_face_size(base_size: u32, mip: u32) -> u32 {
+    if mip >= 32 { 1 } else { std.num.max<u32>(1, base_size >> mip) }
+}
+
+priv fn checked_bibl_bytes(base_size: u32, mip_count: u32) -> Option<u64> {
+    if base_size == 0 || base_size > MAX_IBL_FACE_SIZE || mip_count == 0 || mip_count > MAX_IBL_MIPS {
+        return .None
+    }
+    let total: u64 = BIBL_HEADER_BYTES
+    for mip in 0..mip_count {
+        let fs = mip_face_size(base_size, mip).to_u64()
+        let mip_bytes = fs * fs * 3 * 6 * 4
+        if mip_bytes > MAX_IBL_BYTES || total > MAX_IBL_BYTES - mip_bytes {
+            return .None
+        }
+        total = total + mip_bytes
+    }
+    .Some(total)
+}
+
+pub fn bake_ibl_with_limits(
+    hdr_bytes: [u8],
+    face_size: u32,
+    prefilter_size: u32,
+    mips: u32,
+    samples: u32,
+    limits: hdr.Limits,
+) -> IblEnv fails { Error } {
+    if face_size == 0 || face_size > MAX_IBL_FACE_SIZE {
+        fail Error.new("IBL face_size out of range (1..=${MAX_IBL_FACE_SIZE})")
+    }
+    if prefilter_size == 0 || prefilter_size > MAX_IBL_FACE_SIZE {
+        fail Error.new("IBL prefilter_size out of range (1..=${MAX_IBL_FACE_SIZE})")
+    }
+    if mips == 0 || mips > MAX_IBL_MIPS {
+        fail Error.new("IBL mip count out of range (1..=${MAX_IBL_MIPS})")
+    }
+    if samples == 0 || samples > MAX_IBL_SAMPLES {
+        fail Error.new("IBL sample count out of range (1..=${MAX_IBL_SAMPLES})")
+    }
+    if checked_bibl_bytes(prefilter_size, mips) is .None {
+        fail Error.new("IBL prefiltered environment exceeds byte budget")
+    }
+    let img = try {
+        hdr.decode(hdr_bytes, limits)?
+    } catch {
+        e => fail Error.new("HDR decode failed: ${e.message}")
+    }
+    let cm = try {
+        hdr.equirect_to_cubemap(img, face_size)?
+    } catch {
+        e => fail Error.new("IBL cubemap conversion failed: ${e.message}")
+    }
+    let sh = hdr.compute_sh9_irradiance(cm)
+    let prefiltered = try {
+        hdr.prefilter_specular(cm, prefilter_size, mips, samples)?
+    } catch {
+        e => fail Error.new("IBL specular prefilter failed: ${e.message}")
+    }
+    IblEnv { sh, prefiltered }
+}
+
+pub fn bake_ibl(
+    hdr_bytes: [u8],
+    face_size: u32,
+    prefilter_size: u32,
+    mips: u32,
+    samples: u32,
+) -> IblEnv fails { Error } {
+    bake_ibl_with_limits(hdr_bytes, face_size, prefilter_size, mips, samples, hdr.Limits.default())?
+}
+
+/// Serializes an `IblEnv` into flat little-endian `BIBL` v1 format:
+/// `["BIBL" u32, version=1 u32, base_size u32, mip_count u32, 27 f32 SH9, flat mip faces f32...]`.
+pub fn pack_ibl(env: IblEnv) -> Vec<u8> {
+    let base_size = env.prefiltered.base_size
+    let mip_count = env.prefiltered.mips.len().to_u32()
+    let cap = match checked_bibl_bytes(base_size, mip_count) {
+        .Some(n) => n,
+        .None => BIBL_HEADER_BYTES,
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_u32_le(BIBL_MAGIC)
+    out.push_u32_le(BIBL_VERSION)
+    out.push_u32_le(base_size)
+    out.push_u32_le(mip_count)
+    for k in 0..9 {
+        for c in 0..3 {
+            out.push_u32_le(std.f32.to_bits(env.sh.coeffs[k][c]))
+        }
+    }
+    for mi in 0..env.prefiltered.mips.len() {
+        let fs = mip_face_size(base_size, mi.to_u32()).to_u64()
+        let expect_len = fs * fs * 3
+        for face in 0..6 {
+            let has_face = face < env.prefiltered.mips[mi].faces.len()
+            for pi in 0..expect_len {
+                let v = if has_face && pi < env.prefiltered.mips[mi].faces[face].len() {
+                    env.prefiltered.mips[mi].faces[face][pi]
+                } else {
+                    0.0
+                }
+                out.push_u32_le(std.f32.to_bits(v))
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn rd_bibl_f32(b: [u8], pos: u64) -> f32 fails { Error } {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(b, pos))
+    if !std.f32.is_finite(v) {
+        fail Error.new("non-finite float in BIBL environment")
+    }
+    v
+}
+
+priv fn rd_bibl_nonneg_f32(b: [u8], pos: u64) -> f32 fails { Error } {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(b, pos))
+    if !std.f32.is_finite(v) || v < 0.0 {
+        fail Error.new("invalid negative or non-finite radiance in BIBL cubemap")
+    }
+    v
+}
+
+/// Parses and strictly validates a `BIBL` v1 blob (magic, version, bounds, exact length, finite floats).
+pub fn unpack_ibl(bytes: [u8]) -> IblEnv fails { Error } {
+    if bytes.len() < BIBL_HEADER_BYTES {
+        fail Error.new("BIBL environment truncated")
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != BIBL_MAGIC {
+        fail Error.new("invalid BIBL magic")
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != BIBL_VERSION {
+        fail Error.new("unsupported BIBL version")
+    }
+    let base_size = std.bytes.load_u32_le(bytes, 8)
+    let mip_count = std.bytes.load_u32_le(bytes, 12)
+    let expect_bytes = match checked_bibl_bytes(base_size, mip_count) {
+        .Some(n) => n,
+        .None => fail Error.new("BIBL dimensions out of range"),
+    }
+    if bytes.len() != expect_bytes {
+        fail Error.new("BIBL byte length mismatch (expected ${expect_bytes}, got ${bytes.len()})")
+    }
+    let pos: u64 = 16
+    let coeffs: [[f32; 3]; 9] = [[0.0f32; 3]; 9]
+    for k in 0..9 {
+        for c in 0..3 {
+            coeffs[k][c] = rd_bibl_f32(bytes, pos)?
+            pos = pos + 4
+        }
+    }
+    let mips: Vec<hdr.Cubemap> = Vec.with_capacity<hdr.Cubemap>(mip_count.to_u64())
+    for mi in 0..mip_count {
+        let fs = mip_face_size(base_size, mi)
+        let nfloats = fs.to_u64() * fs.to_u64() * 3
+        let faces: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(6)
+        for _ in 0..6 {
+            let data: Vec<f32> = Vec.with_capacity<f32>(nfloats)
+            for _ in 0..nfloats {
+                data.push(rd_bibl_nonneg_f32(bytes, pos)?)
+                pos = pos + 4
+            }
+            faces.push(move data)
+        }
+        mips.push(hdr.Cubemap { face_size: fs, faces })
+    }
+    IblEnv {
+        sh: hdr.Sh9 { coeffs },
+        prefiltered: hdr.PrefilteredEnv { base_size, mips },
+    }
+}
+
+priv fn sample_cubemap_bilinear(pref: hdr.PrefilteredEnv, mi: u64, face: u64, u: f32, v: f32) -> [f32; 3] {
+    if mi >= pref.mips.len() || face >= pref.mips[mi].faces.len() {
+        return [0.0, 0.0, 0.0]
+    }
+    let fs = pref.mips[mi].face_size.to_u64()
+    if fs == 0 || (pref.mips[mi].faces[face].len() / 3) / fs < fs {
+        return [0.0, 0.0, 0.0]
+    }
+    let max_i = (fs - 1).to_f32()
+    let fx = std.f32.clamp((u * 0.5 + 0.5) * fs.to_f32() - 0.5, 0.0, max_i)
+    let fy = std.f32.clamp((v * 0.5 + 0.5) * fs.to_f32() - 0.5, 0.0, max_i)
+    let x0 = std.f32.floor(fx).to_u64()
+    let y0 = std.f32.floor(fy).to_u64()
+    let x1 = std.num.min<u64>(x0 + 1, fs - 1)
+    let y1 = std.num.min<u64>(y0 + 1, fs - 1)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let wx0 = 1.0 - tx
+    let wy0 = 1.0 - ty
+    let i00 = (y0 * fs + x0) * 3
+    let i10 = (y0 * fs + x1) * 3
+    let i01 = (y1 * fs + x0) * 3
+    let i11 = (y1 * fs + x1) * 3
+    // Index nested face Vecs directly to avoid cloning face storage per sample.
+    let r = (pref.mips[mi].faces[face][i00] * wx0 + pref.mips[mi].faces[face][i10] * tx) * wy0 +
+            (pref.mips[mi].faces[face][i01] * wx0 + pref.mips[mi].faces[face][i11] * tx) * ty
+    let g = (pref.mips[mi].faces[face][i00 + 1] * wx0 + pref.mips[mi].faces[face][i10 + 1] * tx) * wy0 +
+            (pref.mips[mi].faces[face][i01 + 1] * wx0 + pref.mips[mi].faces[face][i11 + 1] * tx) * ty
+    let b = (pref.mips[mi].faces[face][i00 + 2] * wx0 + pref.mips[mi].faces[face][i10 + 2] * tx) * wy0 +
+            (pref.mips[mi].faces[face][i01 + 2] * wx0 + pref.mips[mi].faces[face][i11 + 2] * tx) * ty
+    [r, g, b]
+}
+
+/// Bilinear within-face + linear cross-mip cubemap lookup matching `blood-hdr` face layout.
+pub fn sample_prefiltered_trilinear(env: hdr.PrefilteredEnv, dir_in: math.Vec3, roughness: f32) -> [f32; 3] {
+    if env.mips.len() == 0 || !dir_in.is_finite() {
+        return [0.0, 0.0, 0.0]
+    }
+    let d = dir_in.try_normalize() ?? math.Vec3.Z
+    let ax = d.x.abs()
+    let ay = d.y.abs()
+    let az = d.z.abs()
+    let face: u64 = 0
+    let u: f32 = 0.0
+    let v: f32 = 0.0
+    if ax >= ay && ax >= az {
+        let ma = 1.0 / ax
+        if d.x > 0.0 { face = 0; u = -d.z * ma; v = -d.y * ma }
+        else { face = 1; u = d.z * ma; v = -d.y * ma }
+    } else if ay >= ax && ay >= az {
+        let ma = 1.0 / ay
+        if d.y > 0.0 { face = 2; u = d.x * ma; v = d.z * ma }
+        else { face = 3; u = d.x * ma; v = -d.z * ma }
+    } else {
+        let ma = 1.0 / az
+        if d.z > 0.0 { face = 4; u = d.x * ma; v = -d.y * ma }
+        else { face = 5; u = -d.x * ma; v = -d.y * ma }
+    }
+    let r = if std.f32.is_finite(roughness) { std.f32.clamp(roughness, 0.0, 1.0) } else { 1.0 }
+    let max_mip_idx = env.mips.len() - 1
+    let mf = r * max_mip_idx.to_f32()
+    let m0 = std.f32.floor(mf).to_u64()
+    let m1 = std.num.min<u64>(m0 + 1, max_mip_idx)
+    let t = mf - m0.to_f32()
+    let c0 = sample_cubemap_bilinear(env, m0, face, u, v)
+    if m0 == m1 || t <= 1.0e-5 {
+        return c0
+    }
+    let c1 = sample_cubemap_bilinear(env, m1, face, u, v)
+    let w0 = 1.0 - t
+    [c0[0] * w0 + c1[0] * t, c0[1] * w0 + c1[1] * t, c0[2] * w0 + c1[2] * t]
+}
+
+/// Analytic Karis/Lazarov split-sum specular BRDF approximation (no BRDF LUT required).
+pub fn env_brdf_approx(f0: [f32; 3], roughness: f32, n_dot_v: f32) -> [f32; 3] {
+    let r = std.f32.clamp(roughness, 0.0, 1.0)
+    let nv = std.f32.clamp(n_dot_v, 0.0, 1.0)
+    let rx = -1.0 * r + 1.0
+    let ry = -0.0275 * r + 0.0425
+    let rz = -0.572 * r + 1.04
+    let rw = 0.022 * r - 0.04
+    let a004 = std.f32.min(rx * rx, std.f32.exp2(-9.28 * nv)) * rx + ry
+    let brdf_x = -1.04 * a004 + rz
+    let brdf_y = 1.04 * a004 + rw
+    [
+        std.f32.max(f0[0] * brdf_x + brdf_y, 0.0),
+        std.f32.max(f0[1] * brdf_x + brdf_y, 0.0),
+        std.f32.max(f0[2] * brdf_x + brdf_y, 0.0),
+    ]
+}

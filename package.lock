@@ -10,6 +10,15 @@ Lock {
       deps: ["meshopt"]
     }
     LockedDep {
+      name: "hdr"
+      url: "https://github.com/TON14/blood-hdr.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "6220f042ba8cdf042d1275563929be745ffb1831"
+      hash: "blake3:180873196d68f6652160ab67bf2f02cfd2204558c7f8056770b83701213915dd"
+      deps: ["math"]
+    }
+    LockedDep {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -17,6 +26,14 @@ Lock {
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"
       path: "pkg/image"
+    }
+    LockedDep {
+      name: "ktx"
+      url: "https://github.com/TON14/blood-ktx.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "57b388914ad2035278d8171e4d8240214258ad13"
+      hash: "blake3:bb36b96a65523dbdfd1623b1aa6354b40b40a064f836d316b86e700d218338be"
     }
     LockedDep {
       name: "math"

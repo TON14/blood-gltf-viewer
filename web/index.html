@@ -71,8 +71,8 @@
   <h1>blood-gltf-viewer</h1>
   <span class="badge">100% Pure Blood · WASM · 0 imports</span>
   <div class="controls">
-    <label class="btn" for="file-input">Open .glb / .gltf+</label>
-    <input id="file-input" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp" />
+    <label class="btn" for="file-input">Open .glb / .gltf+ / .hdr</label>
+    <input id="file-input" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,.hdr" />
     <select id="res-select" title="Render resolution">
       <option value="320x240">320×240</option>
       <option value="480x360" selected>480×360</option>
@@ -81,13 +81,14 @@
     </select>
     <button id="play-btn" class="active">Pause</button>
     <button id="mode-btn">PBR</button>
+    <button id="clear-ibl-btn" hidden>Clear IBL</button>
     <button id="reset-btn">Reset Cam</button>
   </div>
 </header>
 <main id="stage">
   <canvas id="view" width="480" height="360"></canvas>
   <div id="drop-hint">
-    <strong style="color:var(--text);font-size:14px">Drop a .glb (or .gltf + .bin + textures) here</strong>
+    <strong style="color:var(--text);font-size:14px">Drop a .glb (or .gltf + .bin + .ktx2 + textures) or .hdr environment here</strong>
     <span>Drag to orbit · Scroll to zoom · Everything renders in pure Blood WASM</span>
   </div>
   <div id="error"></div>

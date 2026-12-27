@@ -4,6 +4,8 @@ pub const WRAP_REPEAT: u64 = 10497
 pub const WRAP_CLAMP_TO_EDGE: u64 = 33071
 pub const WRAP_MIRRORED_REPEAT: u64 = 33648
 
+pub const KTX2_MAGIC: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+
 @derive(Copy)
 pub struct TexSpan {
     pub offset: u64
@@ -47,7 +49,45 @@ pub fn checked_rgba_fits(w: u32, h: u32, avail: u64) -> bool {
     (avail / 4) / w.to_u64() >= h.to_u64()
 }
 
-pub fn decode_texture(bytes: [u8]) -> Tex2D fails { Error } {
+pub fn is_ktx2(bytes: [u8]) -> bool {
+    if bytes.len() < 12 { return false }
+    for i in 0..12 {
+        if bytes[i] != KTX2_MAGIC[i] { return false }
+    }
+    true
+}
+
+pub fn default_ktx_limits(max_uncompressed_bytes: u64) -> ktx.Limits {
+    ktx.Limits {
+        max_dim: 16384,
+        max_levels: 16,
+        max_layers_faces: 1,
+        max_uncompressed_bytes: std.num.max<u64>(16, max_uncompressed_bytes),
+    }
+}
+
+/// Returns `(pixel_width, pixel_height, level_count)` from a KTX2 header without decoding pixels.
+pub fn ktx2_header_mip_dims(bytes: [u8], limits: ktx.Limits) -> (u32, u32, u32) fails { Error } {
+    let hdr = try {
+        ktx.parse_header(bytes, limits)?
+    } catch {
+        e => fail Error.new("KTX2 header parse failed: ${e.message}")
+    }
+    (hdr.pixel_width, hdr.pixel_height, hdr.levels.len().to_u32())
+}
+
+pub fn decode_texture_mip(bytes: [u8], mip: u32, limits: ktx.Limits) -> Tex2D fails { Error } {
+    if is_ktx2(bytes) {
+        let img = try {
+            ktx.decode_level(bytes, mip, 0, 0, limits)?
+        } catch {
+            e => fail Error.new("KTX2 decode failed: ${e.message}")
+        }
+        if !checked_rgba_fits(img.w, img.h, img.pixels.len()) {
+            fail Error.new("decoded KTX2 dimensions invalid or pixel buffer too short")
+        }
+        return Tex2D { w: img.w, h: img.h, pixels: move img.pixels }
+    }
     let img = try {
         image.decode(bytes, image.Caps.default())?
     } catch {
@@ -57,6 +97,10 @@ pub fn decode_texture(bytes: [u8]) -> Tex2D fails { Error } {
         fail Error.new("decoded image dimensions invalid or pixel buffer too short")
     }
     Tex2D { w: img.w, h: img.h, pixels: move img.pixels }
+}
+
+pub fn decode_texture(bytes: [u8]) -> Tex2D fails { Error } {
+    decode_texture_mip(bytes, 0, default_ktx_limits(DEFAULT_MAX_ATLAS_BYTES))?
 }
 
 pub fn srgb_to_linear(c_in: f32) -> f32 {
@@ -93,7 +137,9 @@ pub fn linear_to_srgb(c_in: f32) -> f32 {
 }
 
 pub fn aces_tonemap(x_in: f32) -> f32 {
-    let x = std.f32.max(x_in, 0.0)
+    if std.f32.is_nan(x_in) || x_in <= 0.0 { return 0.0 }
+    if std.f32.is_infinite(x_in) { return 1.0 }
+    let x = std.f32.clamp(x_in, 0.0, 65504.0)
     let num = x * (2.51 * x + 0.03)
     let den = x * (2.43 * x + 0.59) + 0.14
     std.f32.clamp(num / den, 0.0, 1.0)
