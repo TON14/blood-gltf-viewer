@@ -11,6 +11,7 @@ const errEl = document.getElementById("error");
 const dropHint = document.getElementById("drop-hint");
 const playBtn = document.getElementById("play-btn");
 const modeBtn = document.getElementById("mode-btn");
+const clearIblBtn = document.getElementById("clear-ibl-btn");
 const resetBtn = document.getElementById("reset-btn");
 const resSel = document.getElementById("res-select");
 const fileInput = document.getElementById("file-input");
@@ -18,12 +19,18 @@ const stage = document.getElementById("stage");
 
 const ERR_CAP = 1024;
 const DEFAULT_SCENE_CAP = 16 * 1024 * 1024;
+const DEFAULT_IBL_CAP = 512 * 1024;
+const MAX_IBL_PACKED_BYTES = 64 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 128 * 1024 * 1024;
 
 let wasm = null;
 let scenePtr = 0;
 let sceneCap = 0;
 let sceneLen = 0;
+let iblPtr = 0;
+let iblCap = 0;
+let iblLen = 0;
+let iblName = "";
 let framePtr = 0;
 let frameCap = 0;
 let paramsPtr = 0;
@@ -55,17 +62,22 @@ let lastX = 0;
 let lastY = 0;
 let hasScene = false;
 let needsRender = false;
+let hasRenderErr = false;
+let iblEpoch = 0;
+let sceneEpoch = 0;
 let animDuration = 0;
 let modelName = "";
 
-function showError(msg) {
+function showError(msg, isRender = false) {
   if (!msg) {
     errEl.style.display = "none";
     errEl.textContent = "";
+    hasRenderErr = false;
     return;
   }
   errEl.style.display = "block";
   errEl.textContent = msg;
+  hasRenderErr = isRender;
 }
 
 function readUtf8(ptr, len) {
@@ -108,8 +120,8 @@ function writeBytes(src) {
   return p;
 }
 
-function packAndLoad(fnName, inputBytes, label) {
-  showError("");
+function packAndLoad(fnName, inputBytes, label, clearErr = true) {
+  if (clearErr) showError("");
   const t0 = performance.now();
   let inPtr = 0;
   let nextPtr = 0;
@@ -181,26 +193,105 @@ function packAndLoad(fnName, inputBytes, label) {
   }
 }
 
+function loadHdrBytes(inputBytes, label) {
+  showError("");
+  const t0 = performance.now();
+  let inPtr = 0;
+  let nextPtr = 0;
+  let nextCap = 0;
+  try {
+    inPtr = writeBytes(inputBytes);
+    nextCap = DEFAULT_IBL_CAP;
+    nextPtr = alloc(nextCap);
+    new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
+    let rc = Number(wasm.viewer_bake_hdr(inPtr, inputBytes.byteLength, nextPtr, nextCap, errPtr, ERR_CAP));
+    if (rc < 0) {
+      const need = -rc;
+      if (need > MAX_IBL_PACKED_BYTES) {
+        showError(`${label}: baked IBL too large (${(need / 1048576).toFixed(1)} MiB)`);
+        return false;
+      }
+      freeIfSet(nextPtr, nextCap);
+      nextPtr = 0;
+      nextCap = 0;
+      nextCap = need;
+      nextPtr = alloc(nextCap);
+      new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
+      rc = Number(wasm.viewer_bake_hdr(inPtr, inputBytes.byteLength, nextPtr, nextCap, errPtr, ERR_CAP));
+    }
+    if (rc <= 0) {
+      const msg = readUtf8(errPtr, ERR_CAP) || "Failed to bake HDR environment";
+      showError(`${label}: ${msg}`);
+      return false;
+    }
+    // Atomic swap so failed HDR loads preserve the active environment
+    const oldPtr = iblPtr, oldCap = iblCap;
+    iblPtr = nextPtr;
+    iblCap = nextCap;
+    iblLen = rc;
+    iblName = label;
+    nextPtr = 0;
+    nextCap = 0;
+    freeIfSet(oldPtr, oldCap);
+    clearIblBtn.hidden = false;
+    clearIblBtn.textContent = `Clear IBL (${label})`;
+    needsRender = true;
+    const ms = (performance.now() - t0).toFixed(1);
+    if (!hasScene) {
+      statsEl.textContent = `IBL ready: ${label} baked in ${ms} ms (${(rc / 1024).toFixed(0)} KB)`;
+    }
+    return true;
+  } catch (e) {
+    showError(`${label}: ${e.message || e}`);
+    return false;
+  } finally {
+    freeIfSet(nextPtr, nextCap);
+    freeIfSet(inPtr, inputBytes.byteLength || 16);
+  }
+}
+
 async function handleFiles(fileList) {
   if (!wasm || !fileList || fileList.length === 0) return;
   try {
     const files = Array.from(fileList);
-    const glb = files.find(f => f.name.toLowerCase().endsWith(".glb"));
+    const hdrFile = files.find(f => f.name.toLowerCase().endsWith(".hdr"));
+    const modelFiles = files.filter(f => f !== hdrFile);
+    let hdrOk = true;
+    if (hdrFile) {
+      const myIblEpoch = ++iblEpoch;
+      if (hdrFile.size > MAX_SINGLE_FILE_BYTES) {
+        showError(`${hdrFile.name}: exceeds 128 MiB browser limit`);
+        hdrOk = false;
+      } else {
+        const hbuf = new Uint8Array(await hdrFile.arrayBuffer());
+        if (myIblEpoch === iblEpoch) {
+          hdrOk = loadHdrBytes(hbuf, hdrFile.name);
+        }
+      }
+      if (modelFiles.length === 0) return;
+    }
+    const glb = modelFiles.find(f => f.name.toLowerCase().endsWith(".glb"));
     if (glb) {
+      const mySceneEpoch = ++sceneEpoch;
       if (glb.size > MAX_SINGLE_FILE_BYTES) {
         showError(`${glb.name}: exceeds 128 MiB browser limit`);
         return;
       }
       const buf = new Uint8Array(await glb.arrayBuffer());
-      packAndLoad("viewer_pack_glb", buf, glb.name);
+      if (mySceneEpoch === sceneEpoch) {
+        packAndLoad("viewer_pack_glb", buf, glb.name, hdrOk);
+      }
       return;
     }
-    const gltf = files.find(f => f.name.toLowerCase().endsWith(".gltf"));
+    const gltf = modelFiles.find(f => f.name.toLowerCase().endsWith(".gltf"));
     if (!gltf) {
-      showError("Please drop a .glb file or a .gltf file with its .bin/textures.");
+      if (!hdrFile) {
+        showError("Please drop a .glb, a .gltf bundle (+ .bin/.ktx2/textures), or a .hdr environment.");
+      }
       return;
     }
-    const ordered = [gltf, ...files.filter(f => f !== gltf)];
+    const mySceneEpoch = ++sceneEpoch;
+    const ordered = [gltf, ...modelFiles.filter(f => f !== gltf)];
     const enc = new TextEncoder();
     const parts = [];
     let total = 4;
@@ -212,6 +303,7 @@ async function handleFiles(fileList) {
       const rel = f.webkitRelativePath ? f.webkitRelativePath.replace(/^[^/]+\//, "") : f.name;
       const nameBytes = enc.encode(rel);
       const data = new Uint8Array(await f.arrayBuffer());
+      if (mySceneEpoch !== sceneEpoch) return;
       parts.push({ nameBytes, data });
       total += 8 + nameBytes.byteLength + data.byteLength;
     }
@@ -225,7 +317,9 @@ async function handleFiles(fileList) {
       dv.setUint32(off, p.data.byteLength, true); off += 4;
       bundle.set(p.data, off); off += p.data.byteLength;
     }
-    packAndLoad("viewer_pack_gltf_bundle", bundle, gltf.name);
+    if (mySceneEpoch === sceneEpoch) {
+      packAndLoad("viewer_pack_gltf_bundle", bundle, gltf.name, hdrOk);
+    }
   } catch (e) {
     showError(`File load failed: ${e.message || e}`);
   }
@@ -249,26 +343,35 @@ function renderFrame() {
     ]);
     new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
     const t0 = performance.now();
-    const rc = wasm.viewer_render_packed(
-      scenePtr, sceneLen, width, height,
-      paramsPtr, 16,
-      framePtr, frameCap,
-      statsPtr, 7,
-      errPtr, ERR_CAP,
-    );
+    const rc = iblLen > 0
+      ? wasm.viewer_render_packed_ibl(
+          scenePtr, sceneLen, iblPtr, iblLen, width, height,
+          paramsPtr, 16,
+          framePtr, frameCap,
+          statsPtr, 7,
+          errPtr, ERR_CAP,
+        )
+      : wasm.viewer_render_packed(
+          scenePtr, sceneLen, width, height,
+          paramsPtr, 16,
+          framePtr, frameCap,
+          statsPtr, 7,
+          errPtr, ERR_CAP,
+        );
     const dt = performance.now() - t0;
     if (rc !== 0) {
-      showError(`Render error: ${readUtf8(errPtr, ERR_CAP) || rc}`);
+      showError(`Render error: ${readUtf8(errPtr, ERR_CAP) || rc}`, true);
       return;
     }
-    showError("");
+    if (hasRenderErr) showError("");
     const src = new Uint8Array(wasm.memory.buffer, framePtr, width * height * 4);
     imageData.data.set(src);
     ctx.putImageData(imageData, 0, 0);
     const st = new Float64Array(wasm.memory.buffer, statsPtr, 7);
     const memMb = (wasm.memory.buffer.byteLength / (1024 * 1024)).toFixed(1);
     const fps = dt > 0.01 ? (1000 / dt).toFixed(0) : "∞";
-    statsEl.textContent = `${modelName} · ${width}×${height} · ${dt.toFixed(1)} ms (${fps} fps) · ${Math.round(st[2])}/${Math.round(st[1])} tris · ${Math.round(st[4])} tex · ${memMb} MB WASM`;
+    const iblTag = iblLen > 0 ? ` · IBL: ${iblName}` : "";
+    statsEl.textContent = `${modelName} · ${width}×${height} · ${dt.toFixed(1)} ms (${fps} fps) · ${Math.round(st[2])}/${Math.round(st[1])} tris · ${Math.round(st[4])} tex${iblTag} · ${memMb} MB WASM`;
   } catch (e) {
     hasScene = false;
     showError(`Render trap: ${e.message || e}`);
@@ -322,6 +425,18 @@ modeBtn.addEventListener("click", () => {
   modeBtn.classList.toggle("active", unlit);
   needsRender = true;
 });
+clearIblBtn.addEventListener("click", () => {
+  iblEpoch++;
+  const oldPtr = iblPtr, oldCap = iblCap;
+  iblPtr = 0; iblCap = 0; iblLen = 0; iblName = "";
+  freeIfSet(oldPtr, oldCap);
+  clearIblBtn.hidden = true;
+  clearIblBtn.textContent = "Clear IBL";
+  needsRender = true;
+  if (!hasScene) {
+    statsEl.textContent = "IBL cleared";
+  }
+});
 resetBtn.addEventListener("click", () => {
   yaw = 0.55; pitch = 0.25; dist = baseDist; target = [...baseTarget];
   needsRender = true;
@@ -343,6 +458,36 @@ stage.addEventListener("drop", e => {
   handleFiles(e.dataTransfer.files);
 });
 
+async function fetchSameOriginLimited(rawUrl, kind) {
+  let resolved;
+  try {
+    resolved = new URL(rawUrl, location.href);
+  } catch {
+    showError(`Invalid ${kind} URL: ${rawUrl}`);
+    return null;
+  }
+  if ((resolved.protocol !== "https:" && resolved.protocol !== "http:") || resolved.origin !== location.origin) {
+    showError(`Blocked cross-origin or disallowed ${kind} URL: ${rawUrl}`);
+    return null;
+  }
+  const resp = await fetch(resolved.href);
+  if (!resp.ok) {
+    showError(`Failed to fetch ${kind} ${rawUrl}: HTTP ${resp.status}`);
+    return null;
+  }
+  const cl = resp.headers.get("content-length");
+  if (cl !== null && Number.isFinite(Number(cl)) && Number(cl) > MAX_SINGLE_FILE_BYTES) {
+    showError(`${kind} ${rawUrl}: exceeds 128 MiB browser limit`);
+    return null;
+  }
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  if (buf.byteLength > MAX_SINGLE_FILE_BYTES) {
+    showError(`${kind} ${rawUrl}: exceeds 128 MiB browser limit`);
+    return null;
+  }
+  return { bytes: buf, label: resolved.pathname.split("/").pop() || kind };
+}
+
 async function init() {
   try {
     const resp = await fetch("gltf_web_viewer.wasm");
@@ -357,23 +502,26 @@ async function init() {
     ensureFrameBuf(width, height);
     statsEl.textContent = `Ready · ${(bytes.byteLength / 1024).toFixed(0)} KB WASM (0 imports)`;
 
+    requestAnimationFrame(tick);
+
     const qs = new URLSearchParams(location.search);
-    const demo = qs.get("demo");
-    if (demo) {
-      const resolved = new URL(demo, location.href);
-      if (resolved.origin !== location.origin) {
-        showError(`Blocked cross-origin demo URL: ${demo}`);
-      } else {
-        const r = await fetch(resolved.href);
-        if (r.ok) {
-          const b = new Uint8Array(await r.arrayBuffer());
-          packAndLoad("viewer_pack_glb", b, resolved.pathname.split("/").pop());
-        } else {
-          showError(`Failed to fetch demo ${demo}: HTTP ${r.status}`);
-        }
+    const envUrl = qs.get("env");
+    let envOk = true;
+    if (envUrl) {
+      const myIblEpoch = ++iblEpoch;
+      const fetched = await fetchSameOriginLimited(envUrl, "env");
+      if (myIblEpoch === iblEpoch) {
+        envOk = fetched ? loadHdrBytes(fetched.bytes, fetched.label) : false;
       }
     }
-    requestAnimationFrame(tick);
+    const demo = qs.get("demo");
+    if (demo) {
+      const mySceneEpoch = ++sceneEpoch;
+      const fetched = await fetchSameOriginLimited(demo, "demo");
+      if (mySceneEpoch === sceneEpoch && fetched) {
+        packAndLoad("viewer_pack_glb", fetched.bytes, fetched.label, envOk);
+      }
+    }
   } catch (e) {
     showError(`WASM init failed: ${e.message}`);
     statsEl.textContent = "Error";
