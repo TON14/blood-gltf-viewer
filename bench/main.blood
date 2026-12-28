@@ -4,7 +4,7 @@ namespace viewer_bench_cli
 
 priv fn outln(s: str) needs { std.sys.Stdio } {
     let line = "${s}\n"
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { e => errln("write_out failed: ${e}") }
 }
 
 priv fn errln(s: str) needs { std.sys.Stdio } {
@@ -44,6 +44,23 @@ priv fn full_frame_hash(fb: gltf_render.Framebuffer) -> u64 {
     fnv1a_u64_le(h, fb.stats.culled_tris)
 }
 
+priv fn parse_u64_arg(label: str, s: str) -> Option<u64> needs { std.sys.Stdio } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { at } => { errln("invalid ${label} '${s}': malformed at ${at}"); return .None },
+        std.Overflow { .. } => { errln("invalid ${label} '${s}': integer overflow"); return .None },
+    }
+    .Some(v)
+}
+
+priv fn parse_u32_arg(label: str, s: str) -> Option<u32> needs { std.sys.Stdio } {
+    let .Some(v) = parse_u64_arg(label, s) else { return .None }
+    if v > std.u32.MAX_U64 {
+        errln("invalid ${label} '${s}': exceeds u32 max")
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
 priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() < 5 {
@@ -51,9 +68,9 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
         return 2
     }
     let model_p = args[0]
-    let w = try { std.num.parse_u64(args[1])?.to_u32() } catch { _ => return 2 }
-    let h = try { std.num.parse_u64(args[2])?.to_u32() } catch { _ => return 2 }
-    let iters = try { std.num.parse_u64(args[3])? } catch { _ => return 2 }
+    let .Some(w) = parse_u32_arg("width", args[1]) else { return 2 }
+    let .Some(h) = parse_u32_arg("height", args[2]) else { return 2 }
+    let .Some(iters) = parse_u64_arg("iters", args[3]) else { return 2 }
     let mode = args[4]
     if iters == 0 { return 2 }
 
@@ -127,7 +144,9 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
         let chk: u64 = 0
         for _ in 0..iters {
             let p = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("unpack: ${e.message}"); return 1 } }
-            chk = chk.wrapping_add(p.nodes.len()).wrapping_add(p.anims.len())
+            let c = p.nodes.len().wrapping_add(p.anims.len())
+            if p.nodes.len() > 0 { c = c.wrapping_add(std.f32.to_bits(p.nodes[0].translation.x).to_u64()) }
+            chk = chk.wrapping_add(c.black_box())
         }
         let t1 = std.perf.now_ns()
         let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
@@ -143,11 +162,18 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
         let t: f32 = 0.0
         for _ in 0..iters {
             let (worlds, vis) = gltf_render.evaluate_world_matrices_and_vis(pose, anim_opt, t)
+            let c: u64 = if vis.len() > 0 && vis[0] { 1 } else { 0 }
+            if worlds.len() > 0 {
+                c = c.wrapping_add(std.f32.to_bits(worlds[worlds.len() - 1].w_axis.y).to_u64())
+            }
             if pose.skins.len() > 0 {
                 let jm = gltf_render.evaluate_joint_matrices(pose, worlds.view_of(), 0)
-                chk = chk.wrapping_add(jm.len())
+                c = c.wrapping_add(jm.len())
+                if jm.len() > 0 {
+                    c = c.wrapping_add(std.f32.to_bits(jm[jm.len() - 1].x_axis.x).to_u64())
+                }
             }
-            if vis.len() > 0 && vis[0] { chk = chk.wrapping_add(1) }
+            chk = chk.wrapping_add(c.black_box())
             t = t + 0.033
         }
         let t1 = std.perf.now_ns()
