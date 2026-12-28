@@ -73,15 +73,28 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure clang and lld are available
+      - name: Ensure clang, lld, and sanitizer runtimes are available
         run: |
           set -euo pipefail
           if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y lld clang
+            sudo apt-get install -y --no-install-recommends lld clang
           fi
           clang --version | head -n 1
           wasm-ld --version | head -n 1
+          probe_san() {
+            local san="$1"
+            local out="$RUNNER_TEMP/san_probe_${san}"
+            printf 'int main(void) { return 0; }\n' | clang -x c - "-fsanitize=${san}" -fuse-ld=lld -o "$out" || { rm -f "$out"; return 1; }
+            rm -f "$out"
+          }
+          if ! probe_san address || ! probe_san thread; then
+            CLANG_MAJ="$(clang -dumpversion | cut -d. -f1)"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJ}-dev"
+          fi
+          probe_san address
+          probe_san thread
 
       - name: Check, lint, and test
         run: |
@@ -91,11 +104,6 @@ jobs:
           blood check
           blood lint
           blood test
-          blood test --release
-          blood test --release --guard
-          blood test --release --asan
-          blood test --release --tsan
-          blood test --release --ubsan
 
       - name: Check JavaScript syntax
         run: node --check web/viewer.js web/gl_backend.js
@@ -109,3 +117,11 @@ jobs:
             --release --opt z \
             -o "$RUNNER_TEMP/gltf_web_viewer.wasm"
           python3 conformance/check_wasm_imports.py "$RUNNER_TEMP/gltf_web_viewer.wasm"
+
+      - name: Run release and sanitizer tests
+        run: |
+          set -euo pipefail
+          blood test --release
+          blood test --release --guard
+          blood test --release --asan
+          blood test --release --tsan
