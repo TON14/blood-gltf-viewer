@@ -239,6 +239,91 @@ pub fn viewer_render_packed(
     render_packed_common(packed, [], w, h, params, mut out_rgba, mut out_stats, mut err_buf)
 }
 
+priv fn put_mat4_at(mut out: [f32], off: u64, m: math.Mat4) {
+    out[off] = m.x_axis.x
+    out[off + 1] = m.x_axis.y
+    out[off + 2] = m.x_axis.z
+    out[off + 3] = m.x_axis.w
+    out[off + 4] = m.y_axis.x
+    out[off + 5] = m.y_axis.y
+    out[off + 6] = m.y_axis.z
+    out[off + 7] = m.y_axis.w
+    out[off + 8] = m.z_axis.x
+    out[off + 9] = m.z_axis.y
+    out[off + 10] = m.z_axis.z
+    out[off + 11] = m.z_axis.w
+    out[off + 12] = m.w_axis.x
+    out[off + 13] = m.w_axis.y
+    out[off + 14] = m.w_axis.z
+    out[off + 15] = m.w_axis.w
+}
+
+/// Evaluates world node matrices, effective visibility flags, and concatenated skin joint matrices
+/// from `BSVN` v1 using pure-Blood `render/animate.blood` helpers (skipping mesh/atlas decoding).
+/// - `anim_idx`: `< 0` for rest pose, else animation index (`>= 0`).
+/// - `out_node_mats`: `nodes.len() * 16` column-major `f32` matrices.
+/// - `out_vis`: `nodes.len()` `u8` flags (`0` hidden / inactive-scene, `1` visible).
+/// - `out_joint_mats`: concatenated `sum(skin.joints.len()) * 16` column-major `f32` matrices.
+/// Returns `0` on success, negative on error (UTF-8 message written to `err_buf`).
+@export("viewer_eval_pose")
+pub fn viewer_eval_pose(
+    packed: [u8],
+    anim_idx: i32,
+    time_sec: f32,
+    mut out_node_mats: [f32],
+    mut out_vis: [u8],
+    mut out_joint_mats: [f32],
+    mut err_buf: [u8],
+) -> i32 {
+    if !std.f32.is_finite(time_sec) {
+        let _ = write_err(mut err_buf, "non-finite time_sec parameter")
+        return -1
+    }
+    let res = try {
+        gltf_render.unpack_scene_pose(packed)?
+    }
+    let scene = match res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            let _ = write_err(mut err_buf, e.message)
+            return -2
+        },
+    }
+    let nn = scene.nodes.len()
+    if out_node_mats.len() / 16 < nn || out_vis.len() < nn {
+        let _ = write_err(mut err_buf, "node pose output buffers too small")
+        return -3
+    }
+    let total_joints: u64 = 0
+    for sk in scene.skins {
+        let jn = sk.joints.len()
+        if jn > (u64.MAX / 16) || total_joints > (u64.MAX / 16) - jn {
+            let _ = write_err(mut err_buf, "joint matrix count overflow")
+            return -3
+        }
+        total_joints = total_joints + jn
+    }
+    if out_joint_mats.len() / 16 < total_joints {
+        let _ = write_err(mut err_buf, "joint matrix output buffer too small")
+        return -3
+    }
+    let anim_opt: Option<u64> = if anim_idx >= 0 { .Some(anim_idx.to_u64()) } else { .None }
+    let (worlds, vis) = gltf_render.evaluate_world_matrices_and_vis(scene, anim_opt, time_sec)
+    for ni in 0..nn {
+        put_mat4_at(mut out_node_mats, ni * 16, worlds[ni])
+        out_vis[ni] = if vis[ni] { 1u8 } else { 0u8 }
+    }
+    let j_off: u64 = 0
+    for si in 0..scene.skins.len() {
+        let jmats = gltf_render.evaluate_joint_matrices(scene, worlds.view_of(), si)
+        for jm in jmats {
+            put_mat4_at(mut out_joint_mats, j_off, jm)
+            j_off = j_off + 16
+        }
+    }
+    0
+}
+
 /// Renders one frame from `packed` using optional `BIBL` v1 `ibl_bytes` (empty = analytic fallback).
 /// `params`: same 16 floats as `viewer_render_packed`, with optional 17th float `ibl_intensity` (default `1.0`).
 @export("viewer_render_packed_ibl")

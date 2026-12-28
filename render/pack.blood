@@ -252,6 +252,21 @@ priv fn rd_count(mut r: PackReader, b: [u8], elem_bytes: u64) -> u64 fails { Err
     n
 }
 
+priv fn rd_skip(mut r: PackReader, b: [u8], elem_bytes: u64) fails { Error } {
+    let n = rd_count(mut r, b, elem_bytes)?
+    r.pos = r.pos + n * elem_bytes
+}
+
+priv fn rd_skip_tex_ref(mut r: PackReader, b: [u8]) fails { Error } {
+    if !rd_bool(mut r, b)? { return }
+    rd_need(r, b, 20)?
+    r.pos = r.pos + 20
+    if rd_bool(mut r, b)? {
+        rd_need(r, b, 36)?
+        r.pos = r.pos + 36
+    }
+}
+
 priv fn rd_mat4(mut r: PackReader, b: [u8]) -> math.Mat4 fails { Error } {
     let x0 = rd_f32(mut r, b)?; let x1 = rd_f32(mut r, b)?; let x2 = rd_f32(mut r, b)?; let x3 = rd_f32(mut r, b)?
     let y0 = rd_f32(mut r, b)?; let y1 = rd_f32(mut r, b)?; let y2 = rd_f32(mut r, b)?; let y3 = rd_f32(mut r, b)?
@@ -519,6 +534,174 @@ pub fn unpack_scene_meta(b: [u8]) -> (LoadedScene, u64, u64) fails { Error } {
         anim_duration,
     }
     (move scene, atlas_off, atlas_len)
+}
+
+/// Unpacks only hierarchy, skins, and animations from `BSVN` v1, skipping mesh
+/// vertex/index arrays and texture atlas bytes with zero geometry allocation while
+/// strictly validating full framing and tags.
+pub fn unpack_scene_pose(b: [u8]) -> LoadedScene fails { Error } {
+    let r = PackReader { pos: 0 }
+    if rd_u32(mut r, b)? != PACK_MAGIC { fail Error.new("invalid packed scene magic") }
+    if rd_u32(mut r, b)? != PACK_VERSION { fail Error.new("unsupported packed scene version") }
+    let has_bounds = rd_bool(mut r, b)?
+    let blo = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+    let bhi = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+    let tri_count = rd_u64(mut r, b)?
+    let tex_decoded = rd_u64(mut r, b)?
+    let tex_skipped = rd_u64(mut r, b)?
+    let anim_duration = rd_f32(mut r, b)?
+
+    let nr = rd_count(mut r, b, 8)?
+    let roots: Vec<u64> = Vec.with_capacity<u64>(nr)
+    for _ in 0..nr { roots.push(rd_u64(mut r, b)?) }
+
+    let nn = rd_count(mut r, b, 52)?
+    let nodes: Vec<LoadedNode> = Vec.with_capacity<LoadedNode>(nn)
+    for _ in 0..nn {
+        let mesh = rd_opt_u64(mut r, b)?
+        let skin = rd_opt_u64(mut r, b)?
+        let visible = rd_bool(mut r, b)?
+        let nc = rd_count(mut r, b, 8)?
+        let children: Vec<u64> = Vec.with_capacity<u64>(nc)
+        for _ in 0..nc { children.push(rd_u64(mut r, b)?) }
+        let translation = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let rotation = math.Quat.from_xyzw(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let scale = math.Vec3.new(rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?)
+        let matrix: Option<math.Mat4> = if !rd_bool(mut r, b)? { .None } else { .Some(rd_mat4(mut r, b)?) }
+        nodes.push(LoadedNode { mesh, skin, visible, children: move children, translation, rotation, scale, matrix })
+    }
+
+    // Skip meshes without allocating geometry arrays
+    let nm = rd_count(mut r, b, 8)?
+    for _ in 0..nm {
+        let np = rd_count(mut r, b, 73)?
+        for _ in 0..np {
+            let _ = rd_opt_u64(mut r, b)?
+            rd_skip(mut r, b, 12)? // positions
+            rd_skip(mut r, b, 12)? // normals
+            rd_skip(mut r, b, 16)? // tangents
+            rd_skip(mut r, b, 8)?  // uv0
+            rd_skip(mut r, b, 8)?  // uv1
+            rd_skip(mut r, b, 16)? // colors
+            rd_skip(mut r, b, 8)?  // joints
+            rd_skip(mut r, b, 16)? // weights
+            rd_skip(mut r, b, 4)?  // indices
+        }
+    }
+
+    let nsk = rd_count(mut r, b, 16)?
+    let skins: Vec<LoadedSkin> = Vec.with_capacity<LoadedSkin>(nsk)
+    for _ in 0..nsk {
+        let nj = rd_count(mut r, b, 8)?
+        let joints: Vec<u64> = Vec.with_capacity<u64>(nj)
+        for _ in 0..nj { joints.push(rd_u64(mut r, b)?) }
+        let ni = rd_count(mut r, b, 64)?
+        let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(ni)
+        for _ in 0..ni { ibms.push(rd_mat4(mut r, b)?) }
+        skins.push(LoadedSkin { joints: move joints, ibms: move ibms })
+    }
+
+    let na = rd_count(mut r, b, 12)?
+    let anims: Vec<LoadedAnim> = Vec.with_capacity<LoadedAnim>(na)
+    for _ in 0..na {
+        let dur = rd_f32(mut r, b)?
+        let nch = rd_count(mut r, b, 34)?
+        let channels: Vec<LoadedAnimChannel> = Vec.with_capacity<LoadedAnimChannel>(nch)
+        for _ in 0..nch {
+            let target_node = rd_u64(mut r, b)?
+            let pk = rd_u8(mut r, b)?
+            let ik = rd_u8(mut r, b)?
+            let path = match pk {
+                0 => gltf.AnimationPath.Translation,
+                1 => gltf.AnimationPath.Rotation,
+                2 => gltf.AnimationPath.Scale,
+                3 => gltf.AnimationPath.Weights,
+                _ => fail Error.new("invalid animation path tag in packed scene"),
+            }
+            let interp = match ik {
+                0 => gltf.AnimationInterpolation.Linear,
+                1 => gltf.AnimationInterpolation.Step,
+                2 => gltf.AnimationInterpolation.CubicSpline,
+                _ => fail Error.new("invalid animation interpolation tag in packed scene"),
+            }
+            let nt = rd_count(mut r, b, 4)?
+            let times: Vec<f32> = Vec.with_capacity<f32>(nt)
+            for _ in 0..nt { times.push(rd_f32(mut r, b)?) }
+            let nv3 = rd_count(mut r, b, 12)?
+            let vec3_vals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nv3)
+            for _ in 0..nv3 { vec3_vals.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            let nq = rd_count(mut r, b, 16)?
+            let quat_vals: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(nq)
+            for _ in 0..nq { quat_vals.push([rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?, rd_f32(mut r, b)?]) }
+            channels.push(LoadedAnimChannel { target_node, path, interp, times: move times, vec3_vals: move vec3_vals, quat_vals: move quat_vals })
+        }
+        anims.push(LoadedAnim { duration: dur, channels: move channels })
+    }
+
+    // Validate materials/textures/images/atlas framing in O(metadata) without copying pixels
+    let nmat = rd_count(mut r, b, 48)?
+    for _ in 0..nmat {
+        rd_need(r, b, 16)?; r.pos = r.pos + 16
+        rd_skip_tex_ref(mut r, b)?
+        rd_need(r, b, 8)?; r.pos = r.pos + 8
+        rd_skip_tex_ref(mut r, b)?
+        rd_skip_tex_ref(mut r, b)?
+        rd_skip_tex_ref(mut r, b)?
+        rd_skip_tex_ref(mut r, b)?
+        rd_need(r, b, 12)?; r.pos = r.pos + 12
+        let am_b = rd_u8(mut r, b)?
+        if am_b > 2 { fail Error.new("invalid alphaMode tag in packed scene") }
+        rd_need(r, b, 4)?; r.pos = r.pos + 4
+        let _ = rd_bool(mut r, b)?
+        let _ = rd_bool(mut r, b)?
+    }
+    let ntex = rd_count(mut r, b, 25)?
+    for _ in 0..ntex {
+        let _ = rd_u64(mut r, b)?
+        let _ = rd_u64(mut r, b)?
+        let _ = rd_u64(mut r, b)?
+        let _ = rd_bool(mut r, b)?
+    }
+    let nimg = rd_count(mut r, b, 1)?
+    let img_spans: Vec<TexSpan> = []
+    for _ in 0..nimg {
+        if rd_bool(mut r, b)? {
+            let offset = rd_u64(mut r, b)?
+            let w = rd_u32(mut r, b)?
+            let h = rd_u32(mut r, b)?
+            img_spans.push(TexSpan { offset, w, h })
+        }
+    }
+    let atlas_len = rd_u64(mut r, b)?
+    let atlas_off = r.pos
+    rd_need(r, b, atlas_len)?
+    if atlas_off + atlas_len != b.len() {
+        fail Error.new("trailing bytes after packed scene atlas")
+    }
+    for sp in img_spans {
+        if sp.offset > atlas_len || !checked_rgba_fits(sp.w, sp.h, atlas_len - sp.offset) {
+            fail Error.new("packed scene TexSpan exceeds atlas bounds")
+        }
+    }
+
+    LoadedScene {
+        roots: move roots,
+        nodes: move nodes,
+        meshes: [],
+        skins: move skins,
+        anims: move anims,
+        materials: [],
+        textures: [],
+        images: [],
+        tex_atlas: [],
+        bounds_lo: blo,
+        bounds_hi: bhi,
+        has_bounds,
+        tri_count,
+        tex_decoded,
+        tex_skipped,
+        anim_duration,
+    }
 }
 
 pub fn render_packed(packed: [u8], cam: Camera, config: RenderConfig, mut fb: Framebuffer) fails { Error } {

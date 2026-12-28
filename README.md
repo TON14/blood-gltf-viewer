@@ -1,6 +1,6 @@
 # blood-gltf-viewer
 
-100% pure-Blood, zero-FFI, zero-`unsafe`, zero-WASM-import **glTF 2.0 / GLB viewer** powered by a pure-Blood CPU PBR software rasterizer (`render/`) and a thin browser host (`web/`).
+100% pure-Blood asset/codec/IBL/animation core (`caps: []`, zero FFI, **0 WASM imports**) with a thin zero-dependency **WebGL2 GPU** renderer (`GPU ↔ CPU` toggle) and a reference pure-Blood CPU PBR software rasterizer.
 
 **Live demo (GitHub Pages):** https://ton14.github.io/blood-gltf-viewer/ (drag & drop any `.glb` or `.gltf` + `.bin`/textures)
 
@@ -13,7 +13,7 @@ Built on:
 ## Workspace Layout
 
 - `render/` (package `gltf_render`, `caps: []`, no `test_caps`): CPU PBR rasterizer (perspective camera, near-plane clipping, backface culling, negative-scale winding, z-buffer, bilinear/nearest sampling, `KHR_texture_transform` incl. `texCoord` override, `KHR_texture_basisu` KTX2 decode with auto-mip atlas budgeting, normal mapping with mirrored-scale & cotangent-frame handedness, Cook-Torrance GGX metallic-roughness + AO + emissive + `BIBL` v1 `SH9` & trilinear GGX prefiltered HDR IBL + ACES filmic tone map, `OPAQUE`/`MASK`/`BLEND` linear-space compositing, skinning, keyframe animations, `KHR_node_visibility` subtree propagation, `BSVN` v1 packed-scene zero-copy atlas rendering, PNG export).
-- `web/` (package `gltf-web-viewer`, `caps: []`): `wasm32-unknown-unknown --emit cdylib --export-memory` module (**0 imports**) + minimal HTML/JS `<canvas>` UI (drag-and-drop `.glb`, multi-file `.gltf` + `.bin` + `.ktx2`/textures, and `.hdr` IBL environments with `Clear IBL`, orbit/zoom, play/pause animation, `PBR ↔ Unlit` toggle, resolution selector, live stats, `?demo=` / `?env=` same-origin URL params).
+- `web/` (package `gltf-web-viewer`, `caps: []`): `wasm32-unknown-unknown --emit cdylib --export-memory` module (**0 imports**) + thin zero-dep WebGL2 GPU backend (`gl_backend.js`: per-image mipmapped textures + anisotropy, `RGBA32F` unlimited GPU skinning, `BIBL` `RGBA32F`/`RGBA16F` cubemap + `SH9`, offscreen linear `RGBA16F` FBO + ACES/sRGB resolve pass, `GPU ↔ CPU` toggle at full DPR) + reference `<canvas>` CPU path (`viewer.js`, drag-and-drop `.glb`, `.gltf` + `.bin` + `.ktx2`/textures, `.hdr` IBL environments with `Clear IBL`, orbit/zoom, play/pause animation, `PBR ↔ Unlit`, `?demo=` / `?env=` same-origin URL params).
 
 *(Native `desktop/` host via `pkg/ui` + `pkg/ui.app` is deferred to a separate milestone.)*
 
@@ -28,7 +28,21 @@ python3 -m http.server 8765 --directory web
 # open http://127.0.0.1:8765/ (or ?demo=relative/path.glb)
 ```
 
-## Verification (`v0.2.0`)
+## Verification (`v0.3.0`)
+
+### Live Browser — WebGL2 GPU vs Pure-Blood CPU (`127.0.0.1`, 0 console / shader / FBO errors)
+
+| Scene | WebGL2 GPU (native DPR) | Pure-Blood CPU (`480×360`) |
+|---|---|---|
+| `DamagedHelmet.glb` + `hdr_sun_rle.hdr` (`RGBA32F`) | **`1256×726`, `0.2 ms` warm cmd submit** (`20.6 ms` cold, `pose 0.6 ms`) | `62.1 ms (16 fps)` |
+| `CesiumMan.glb` (animated GPU skinning) | **`910×1080`, `0.1–0.3 ms`**, `pose 0.1–0.2 ms`, `33.6 MB WASM` | `8.2–9.1 ms (110–122 fps)` |
+
+*(Note: GPU `ms` measures JS WebGL2 command submission, not GPU timer queries; visual colors, cyan sky reflection, and warm ground bounce match the CPU reference with zero double-sRGB washout.)*
+
+### WASM Build (`gltf_web_viewer.wasm`, `1,279,849 B` raw / **`463,399 B` gzip**, **0 imports**)
+
+- New export `viewer_eval_pose` evaluates animation, node visibility, and skinning matrices in pure Blood (`CesiumMan`: `0.26 ms` warm, `19/19` joints; `DamagedHelmet`: `0.03 ms`).
+- `blood check`: 0 errors | `blood lint` (`{"lexicon": true}`): 0 findings | `blood test`: **16 / 16 PASS** (hermetic, `caps: []`) | Round-2 adversarial review: **`PASS`** (0 High, 0 Medium).
 
 ### Blender 5.1.2 Headless Visual Oracle (`320×240`, release CPU)
 
@@ -46,22 +60,15 @@ python3 -m http.server 8765 --directory web
 | `BrainStem/glTF-Meshopt/BrainStem.gltf` (61.7k tris, vs uncompressed ref) | **0.9825** | **0 px** | `4,951 / 5,007` | **6.6 ms** |
 | `CesiumMan` motion (`t0` vs `t1`) | Blood **0.4438** vs Blender **0.4399** | — | — | — |
 
-### WASM Build (`gltf_web_viewer.wasm`, `1,260,836 B` raw / **`460,284 B` gzip**, **0 imports**)
-
-- `viewer_bake_hdr` (`hdr_sun_rle.hdr` → `392,956 B` `BIBL` v1): **`39–41 ms`** in WASM (with `8 MP` / `~96 MiB` decode cap)
-- `AnisotropyBarnLamp` (`glTF-KTX-BasisU`): pack `64.4 MiB`, render `6.6 ms` with IBL (`9.3 ms` without)
-- `StainedGlassLamp` (`glTF-KTX-BasisU`): pack `75.5 MiB`, render `9.1 ms` with IBL (`13.3 ms` without)
-- `FlightHelmet` (`glTF-KTX-BasisU`, auto-mip `L1`): pack `54.6 MiB`, render `19.6 ms` with IBL (`19.7 ms` without)
-- `ChronographWatch` (`KHR_materials_transmission`) & `CarConcept` (`KHR_draco_mesh_compression`): fail loudly with unsupported required extension errors
-
 ### Quality & Scope
 
-- `blood check`: 0 errors | `blood lint` (`{"lexicon": true}`): 0 findings | `blood test`: **15 / 15 PASS** (hermetic, `caps: []`) | Round-2 adversarial review: **`PASS`** (0 High, 0 Medium)
 - **Known limits (honest scope):**
-  - CPU software rasterizer targets typical interactive scenes at `320×240`–`800×600`; multi-million-triangle 4K/60 FPS requires a future thin hardware GPU backend.
-  - `KHR_draco_mesh_compression`, `KHR_materials_transmission`, `KHR_materials_anisotropy`, `KHR_lights_punctual` shading, `EXT_texture_webp`, morph target weights, and `Lines`/`Points` primitives are not yet implemented.
-  - Hard-coded studio directional key/fill lights currently remain layered on top of active IBL (`render/raster.blood`); calibrate `ibl_intensity` accordingly.
-  - `web/` keeps no global mutable state or `unsafe`, so assets exceeding the `16 MiB` initial packed buffer retry once on load and unpack geometry headers per frame while sampling the RGBA8 texture atlas zero-copy in place.
+  - Offscreen single-sample `RGBA16F` linear FBO disables default-backbuffer MSAA while blending in linear space; fallback without `EXT_color_buffer_float`/`half_float` renders directly to sRGB backbuffer (no double-encoding).
+  - `BLEND` pass sorts per primitive (center distance), not per triangle.
+  - `KHR_draco_mesh_compression`, `KHR_materials_transmission`, `KHR_materials_anisotropy`, `KHR_lights_punctual` shading, `EXT_texture_webp`, morph target weights, and `Lines`/`Points` primitives are not yet implemented in the viewer (`blood-draco` is currently being built separately).
+  - Hard-coded studio directional key/fill lights currently remain layered on top of active IBL (`render/raster.blood` & `web/gl_backend.js`); calibrate `ibl_intensity` accordingly.
+  - Peak WASM RAM hits `~423–439 MB` while unpacking 5× 2K `DamagedHelmet` textures (zero per-frame leak).
+  - `web/` keeps no global mutable state or `unsafe`, so assets exceeding the `16 MiB` initial packed buffer retry once on load and sample the RGBA8 texture atlas zero-copy in place on the CPU path.
 
 ## License
 

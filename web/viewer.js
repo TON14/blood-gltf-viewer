@@ -1,16 +1,20 @@
 "use strict";
 
-// Thin browser bridge for blood-gltf-viewer (zero 3D math in JS).
-// All parsing, meshopt decompression, image decoding, animation, skinning,
-// and PBR rasterization run inside `gltf_web_viewer.wasm` with zero imports.
+// Thin browser bridge for blood-gltf-viewer (zero parsing, validation, IBL baking,
+// animation, or skinning math in JS).
+// All parsing, meshopt/KTX2 decompression, HDR IBL baking, animation/skinning/visibility,
+// and the reference CPU software rasterizer run inside `gltf_web_viewer.wasm` with zero imports.
 
-const canvas = document.getElementById("view");
-const ctx = canvas.getContext("2d");
+const glCanvas = document.getElementById("gl-canvas");
+const cpuCanvas = document.getElementById("cpu-canvas");
+const ctx = cpuCanvas.getContext("2d");
+const badgeEl = document.getElementById("backend-badge");
 const statsEl = document.getElementById("stats");
 const errEl = document.getElementById("error");
 const dropHint = document.getElementById("drop-hint");
 const playBtn = document.getElementById("play-btn");
 const modeBtn = document.getElementById("mode-btn");
+const backendBtn = document.getElementById("backend-btn");
 const clearIblBtn = document.getElementById("clear-ibl-btn");
 const resetBtn = document.getElementById("reset-btn");
 const resSel = document.getElementById("res-select");
@@ -22,6 +26,8 @@ const DEFAULT_SCENE_CAP = 16 * 1024 * 1024;
 const DEFAULT_IBL_CAP = 512 * 1024;
 const MAX_IBL_PACKED_BYTES = 64 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 128 * 1024 * 1024;
+const MAX_GPU_W = 1920;
+const MAX_GPU_H = 1080;
 
 let wasm = null;
 let scenePtr = 0;
@@ -38,9 +44,29 @@ let statsPtr = 0;
 let camOutPtr = 0;
 let errPtr = 0;
 
-let width = 480;
-let height = 360;
-let imageData = ctx.createImageData(width, height);
+// Reusable WASM pose buffers for GPU backend (`viewer_eval_pose`)
+let nodeMatsPtr = 0;
+let nodeMatsCap = 0;
+let visPtr = 0;
+let visCap = 0;
+let jointMatsPtr = 0;
+let jointMatsCap = 0;
+let poseNodeCount = 0;
+let poseJointCount = 0;
+let poseAnimCount = 0;
+let poseReady = false;
+let poseDirty = true;
+let jointsDirty = true;
+
+let cpuWidth = 480;
+let cpuHeight = 360;
+let lastCpuResValue = "480x360";
+let imageData = ctx.createImageData(cpuWidth, cpuHeight);
+
+let glBackend = null;
+let useGpu = false;
+let gpuSceneSynced = false;
+let gpuIblSynced = false;
 
 // Camera orbit state
 let target = [0, 0, 0];
@@ -67,6 +93,8 @@ let iblEpoch = 0;
 let sceneEpoch = 0;
 let animDuration = 0;
 let modelName = "";
+let sceneTriCount = 0;
+let sceneTexCount = 0;
 
 function showError(msg, isRender = false) {
   if (!msg) {
@@ -97,6 +125,50 @@ function freeIfSet(ptr, cap) {
   if (ptr && cap) wasm.blood_free(ptr, cap);
 }
 
+function computeGpuSize() {
+  const rect = glCanvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let w = Math.max(1, Math.round((rect.width || 960) * dpr));
+  let h = Math.max(1, Math.round((rect.height || 720) * dpr));
+  if (w > MAX_GPU_W) {
+    const s = MAX_GPU_W / w;
+    w = MAX_GPU_W;
+    h = Math.max(1, Math.round(h * s));
+  }
+  if (h > MAX_GPU_H) {
+    const s = MAX_GPU_H / h;
+    h = MAX_GPU_H;
+    w = Math.max(1, Math.round(w * s));
+  }
+  return [w, h];
+}
+
+function syncBackendUi() {
+  const gpuAvail = glBackend && !glBackend.isContextLost();
+  if (useGpu && !gpuAvail) useGpu = false;
+  glCanvas.hidden = !useGpu;
+  cpuCanvas.hidden = useGpu;
+  backendBtn.textContent = useGpu ? "GPU" : "CPU";
+  backendBtn.classList.toggle("active", useGpu);
+  backendBtn.disabled = !gpuAvail;
+  backendBtn.title = gpuAvail
+    ? "Toggle WebGL2 GPU vs Pure Blood CPU rasterizer"
+    : "WebGL2 unavailable — using Pure Blood CPU rasterizer";
+  badgeEl.textContent = useGpu
+    ? "WebGL2 GPU · Pure Blood WASM · 0 imports"
+    : "100% Pure Blood · WASM · 0 imports";
+  if (useGpu) {
+    if (resSel.value !== "auto") lastCpuResValue = resSel.value;
+    resSel.value = "auto";
+    resSel.disabled = true;
+    resSel.title = "GPU uses native DPR resolution (switch to CPU to change software resolution)";
+  } else {
+    resSel.disabled = false;
+    resSel.value = lastCpuResValue;
+    resSel.title = "CPU software render resolution";
+  }
+}
+
 function ensureFrameBuf(w, h) {
   const need = w * h * 4;
   if (need > frameCap) {
@@ -107,17 +179,96 @@ function ensureFrameBuf(w, h) {
     framePtr = alloc(need);
     frameCap = need;
   }
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
+  if (cpuCanvas.width !== w || cpuCanvas.height !== h) {
+    cpuCanvas.width = w;
+    cpuCanvas.height = h;
     imageData = ctx.createImageData(w, h);
   }
+}
+
+function ensurePoseBufs(nodeCount, jointCount) {
+  const nmNeed = Math.max(16, nodeCount * 16 * 4);
+  if (nmNeed > nodeMatsCap) {
+    const oldPtr = nodeMatsPtr, oldCap = nodeMatsCap;
+    nodeMatsPtr = 0; nodeMatsCap = 0;
+    freeIfSet(oldPtr, oldCap);
+    nodeMatsPtr = alloc(nmNeed);
+    nodeMatsCap = nmNeed;
+  }
+  const visNeed = Math.max(16, nodeCount);
+  if (visNeed > visCap) {
+    const oldPtr = visPtr, oldCap = visCap;
+    visPtr = 0; visCap = 0;
+    freeIfSet(oldPtr, oldCap);
+    visPtr = alloc(visNeed);
+    visCap = visNeed;
+  }
+  const jmNeed = Math.max(16, jointCount * 16 * 4);
+  if (jmNeed > jointMatsCap) {
+    const oldPtr = jointMatsPtr, oldCap = jointMatsCap;
+    jointMatsPtr = 0; jointMatsCap = 0;
+    freeIfSet(oldPtr, oldCap);
+    jointMatsPtr = alloc(jmNeed);
+    jointMatsCap = jmNeed;
+  }
+  poseNodeCount = nodeCount;
+  poseJointCount = jointCount;
 }
 
 function writeBytes(src) {
   const p = alloc(src.byteLength || 16);
   new Uint8Array(wasm.memory.buffer, p, src.byteLength).set(src);
   return p;
+}
+
+function uploadSceneToGpuFromWasm() {
+  if (!glBackend || glBackend.isContextLost() || sceneLen <= 0) {
+    gpuSceneSynced = false;
+    return true;
+  }
+  try {
+    // Copy slice out of WASM memory only during upload (BSVN parser reads in place)
+    const packedView = new Uint8Array(wasm.memory.buffer, scenePtr, sceneLen);
+    const info = glBackend.uploadScene(packedView);
+    ensurePoseBufs(info.nodeCount, info.totalJoints);
+    poseAnimCount = info.animCount;
+    poseReady = false;
+    poseDirty = true;
+    jointsDirty = true;
+    gpuSceneSynced = true;
+    return true;
+  } catch (e) {
+    glBackend.disposeScene();
+    poseReady = false;
+    poseNodeCount = 0;
+    poseJointCount = 0;
+    poseAnimCount = 0;
+    gpuSceneSynced = false;
+    showError(`WebGL2 scene upload failed (falling back to CPU): ${e.message || e}`);
+    useGpu = false;
+    syncBackendUi();
+    return false;
+  }
+}
+
+function uploadIblToGpuFromWasm() {
+  if (!glBackend || glBackend.isContextLost() || iblLen <= 0) {
+    gpuIblSynced = false;
+    return true;
+  }
+  try {
+    const biblView = new Uint8Array(wasm.memory.buffer, iblPtr, iblLen);
+    glBackend.uploadIbl(biblView);
+    gpuIblSynced = true;
+    return true;
+  } catch (e) {
+    glBackend.disposeIbl();
+    gpuIblSynced = false;
+    showError(`WebGL2 IBL upload failed (falling back to CPU): ${e.message || e}`);
+    useGpu = false;
+    syncBackendUi();
+    return false;
+  }
 }
 
 function packAndLoad(fnName, inputBytes, label, clearErr = true) {
@@ -175,14 +326,23 @@ function packAndLoad(fnName, inputBytes, label, clearErr = true) {
     pitch = Math.asin(Math.max(-0.98, Math.min(0.98, dy / baseDist)));
     znear = cf[6];
     zfar = cf[7];
+    sceneTriCount = Math.round(cf[8]);
+    sceneTexCount = Math.round(cf[9]);
     animDuration = cf[10];
     animTime = 0;
     modelName = label;
     hasScene = true;
+    poseReady = false;
+    poseDirty = true;
+    jointsDirty = true;
+    gpuSceneSynced = false;
+    if (glBackend && !glBackend.isContextLost()) {
+      uploadSceneToGpuFromWasm();
+    }
     needsRender = true;
     dropHint.classList.add("hidden");
     const loadMs = (performance.now() - t0).toFixed(1);
-    statsEl.textContent = `${label} loaded in ${loadMs} ms · ${Math.round(cf[8])} tris · ${Math.round(cf[9])} tex`;
+    statsEl.textContent = `${label} loaded in ${loadMs} ms · ${sceneTriCount} tris · ${sceneTexCount} tex`;
     return true;
   } catch (e) {
     showError(`${label}: ${e.message || e}`);
@@ -233,6 +393,10 @@ function loadHdrBytes(inputBytes, label) {
     nextPtr = 0;
     nextCap = 0;
     freeIfSet(oldPtr, oldCap);
+    gpuIblSynced = false;
+    if (glBackend && !glBackend.isContextLost()) {
+      uploadIblToGpuFromWasm();
+    }
     clearIblBtn.hidden = false;
     clearIblBtn.textContent = `Clear IBL (${label})`;
     needsRender = true;
@@ -256,6 +420,7 @@ async function handleFiles(fileList) {
     const files = Array.from(fileList);
     const hdrFile = files.find(f => f.name.toLowerCase().endsWith(".hdr"));
     const modelFiles = files.filter(f => f !== hdrFile);
+    const mySceneEpoch = modelFiles.length > 0 ? ++sceneEpoch : 0;
     let hdrOk = true;
     if (hdrFile) {
       const myIblEpoch = ++iblEpoch;
@@ -272,7 +437,6 @@ async function handleFiles(fileList) {
     }
     const glb = modelFiles.find(f => f.name.toLowerCase().endsWith(".glb"));
     if (glb) {
-      const mySceneEpoch = ++sceneEpoch;
       if (glb.size > MAX_SINGLE_FILE_BYTES) {
         showError(`${glb.name}: exceeds 128 MiB browser limit`);
         return;
@@ -290,7 +454,6 @@ async function handleFiles(fileList) {
       }
       return;
     }
-    const mySceneEpoch = ++sceneEpoch;
     const ordered = [gltf, ...modelFiles.filter(f => f !== gltf)];
     const enc = new TextEncoder();
     const parts = [];
@@ -325,56 +488,143 @@ async function handleFiles(fileList) {
   }
 }
 
+function cameraEye() {
+  const cp = Math.cos(pitch);
+  return [
+    target[0] + dist * cp * Math.sin(yaw),
+    target[1] + dist * Math.sin(pitch),
+    target[2] + dist * cp * Math.cos(yaw),
+  ];
+}
+
+function renderGpuFrame() {
+  if (!glBackend || glBackend.isContextLost() || !glBackend.hasScene() || !gpuSceneSynced) {
+    if (!uploadSceneToGpuFromWasm()) {
+      renderCpuFrame();
+      return;
+    }
+  }
+  if (iblLen > 0 && (!glBackend.hasIbl() || !gpuIblSynced)) {
+    if (!uploadIblToGpuFromWasm()) {
+      renderCpuFrame();
+      return;
+    }
+  }
+  const t0 = performance.now();
+  let poseMs = 0;
+  if (!poseReady || poseDirty) {
+    const pt0 = performance.now();
+    new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
+    const animIdx = poseAnimCount > 0 ? 0 : -1;
+    const rc = wasm.viewer_eval_pose(
+      scenePtr, sceneLen,
+      animIdx, animTime,
+      nodeMatsPtr, poseNodeCount * 16,
+      visPtr, poseNodeCount,
+      jointMatsPtr, poseJointCount * 16,
+      errPtr, ERR_CAP,
+    );
+    poseMs = performance.now() - pt0;
+    if (rc !== 0) {
+      showError(`Pose error: ${readUtf8(errPtr, ERR_CAP) || rc}`, true);
+      return;
+    }
+    poseReady = true;
+    poseDirty = false;
+    jointsDirty = true;
+  }
+  const [gw, gh] = computeGpuSize();
+  const eye = cameraEye();
+  const nodeMats = new Float32Array(wasm.memory.buffer, nodeMatsPtr, poseNodeCount * 16);
+  const nodeVis = new Uint8Array(wasm.memory.buffer, visPtr, poseNodeCount);
+  const jointMats = poseJointCount > 0
+    ? new Float32Array(wasm.memory.buffer, jointMatsPtr, poseJointCount * 16)
+    : null;
+  const drawn = glBackend.render({
+    w: gw,
+    h: gh,
+    eye,
+    target,
+    yfov,
+    znear,
+    zfar,
+    unlit,
+    nodeMats,
+    nodeVis,
+    jointMats,
+    jointsDirty,
+    iblIntensity: 1.0,
+  });
+  jointsDirty = false;
+  const dt = performance.now() - t0;
+  if (hasRenderErr) showError("");
+  const memMb = (wasm.memory.buffer.byteLength / (1024 * 1024)).toFixed(1);
+  const fps = dt > 0.01 ? (1000 / dt).toFixed(0) : "∞";
+  const iblFmt = iblLen > 0 && glBackend.getIblFormat() ? ` (${glBackend.getIblFormat()})` : "";
+  const iblTag = iblLen > 0 ? ` · IBL: ${iblName}${iblFmt}` : "";
+  const poseTag = poseMs > 0.05 ? ` (pose ${poseMs.toFixed(1)} ms)` : "";
+  statsEl.textContent = `${modelName} · GPU ${gw}×${gh} · ${dt.toFixed(1)} ms${poseTag} (${fps} fps) · ${drawn}/${sceneTriCount} tris · ${sceneTexCount} tex${iblTag} · ${memMb} MB WASM`;
+}
+
+function renderCpuFrame() {
+  ensureFrameBuf(cpuWidth, cpuHeight);
+  const eye = cameraEye();
+  const pf = new Float32Array(wasm.memory.buffer, paramsPtr, 16);
+  pf.set([
+    eye[0], eye[1], eye[2],
+    target[0], target[1], target[2],
+    yfov, znear, zfar,
+    animTime, 0, unlit ? 1 : 0,
+    24, 26, 32, 255,
+  ]);
+  new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
+  const t0 = performance.now();
+  const rc = iblLen > 0
+    ? wasm.viewer_render_packed_ibl(
+        scenePtr, sceneLen, iblPtr, iblLen, cpuWidth, cpuHeight,
+        paramsPtr, 16,
+        framePtr, frameCap,
+        statsPtr, 7,
+        errPtr, ERR_CAP,
+      )
+    : wasm.viewer_render_packed(
+        scenePtr, sceneLen, cpuWidth, cpuHeight,
+        paramsPtr, 16,
+        framePtr, frameCap,
+        statsPtr, 7,
+        errPtr, ERR_CAP,
+      );
+  const dt = performance.now() - t0;
+  if (rc !== 0) {
+    showError(`Render error: ${readUtf8(errPtr, ERR_CAP) || rc}`, true);
+    return;
+  }
+  if (hasRenderErr) showError("");
+  const src = new Uint8Array(wasm.memory.buffer, framePtr, cpuWidth * cpuHeight * 4);
+  imageData.data.set(src);
+  ctx.putImageData(imageData, 0, 0);
+  const st = new Float64Array(wasm.memory.buffer, statsPtr, 7);
+  const memMb = (wasm.memory.buffer.byteLength / (1024 * 1024)).toFixed(1);
+  const fps = dt > 0.01 ? (1000 / dt).toFixed(0) : "∞";
+  const iblTag = iblLen > 0 ? ` · IBL: ${iblName}` : "";
+  statsEl.textContent = `${modelName} · CPU ${cpuWidth}×${cpuHeight} · ${dt.toFixed(1)} ms (${fps} fps) · ${Math.round(st[2])}/${Math.round(st[1])} tris · ${Math.round(st[4])} tex${iblTag} · ${memMb} MB WASM`;
+}
+
 function renderFrame() {
   if (!wasm || !hasScene) return;
   try {
-    ensureFrameBuf(width, height);
-    const cp = Math.cos(pitch);
-    const ex = target[0] + dist * cp * Math.sin(yaw);
-    const ey = target[1] + dist * Math.sin(pitch);
-    const ez = target[2] + dist * cp * Math.cos(yaw);
-    const pf = new Float32Array(wasm.memory.buffer, paramsPtr, 16);
-    pf.set([
-      ex, ey, ez,
-      target[0], target[1], target[2],
-      yfov, znear, zfar,
-      animTime, 0, unlit ? 1 : 0,
-      24, 26, 32, 255,
-    ]);
-    new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
-    const t0 = performance.now();
-    const rc = iblLen > 0
-      ? wasm.viewer_render_packed_ibl(
-          scenePtr, sceneLen, iblPtr, iblLen, width, height,
-          paramsPtr, 16,
-          framePtr, frameCap,
-          statsPtr, 7,
-          errPtr, ERR_CAP,
-        )
-      : wasm.viewer_render_packed(
-          scenePtr, sceneLen, width, height,
-          paramsPtr, 16,
-          framePtr, frameCap,
-          statsPtr, 7,
-          errPtr, ERR_CAP,
-        );
-    const dt = performance.now() - t0;
-    if (rc !== 0) {
-      showError(`Render error: ${readUtf8(errPtr, ERR_CAP) || rc}`, true);
-      return;
-    }
-    if (hasRenderErr) showError("");
-    const src = new Uint8Array(wasm.memory.buffer, framePtr, width * height * 4);
-    imageData.data.set(src);
-    ctx.putImageData(imageData, 0, 0);
-    const st = new Float64Array(wasm.memory.buffer, statsPtr, 7);
-    const memMb = (wasm.memory.buffer.byteLength / (1024 * 1024)).toFixed(1);
-    const fps = dt > 0.01 ? (1000 / dt).toFixed(0) : "∞";
-    const iblTag = iblLen > 0 ? ` · IBL: ${iblName}` : "";
-    statsEl.textContent = `${modelName} · ${width}×${height} · ${dt.toFixed(1)} ms (${fps} fps) · ${Math.round(st[2])}/${Math.round(st[1])} tris · ${Math.round(st[4])} tex${iblTag} · ${memMb} MB WASM`;
+    if (useGpu) renderGpuFrame();
+    else renderCpuFrame();
   } catch (e) {
-    hasScene = false;
-    showError(`Render trap: ${e.message || e}`);
+    if (useGpu) {
+      showError(`WebGL2 render error (falling back to CPU): ${e.message || e}`);
+      useGpu = false;
+      syncBackendUi();
+      needsRender = true;
+    } else {
+      hasScene = false;
+      showError(`Render trap: ${e.message || e}`);
+    }
   }
 }
 
@@ -385,6 +635,7 @@ function tick(now) {
   if (hasScene) {
     if (playing && animDuration > 0) {
       animTime = (animTime + elapsed) % animDuration;
+      poseDirty = true;
       needsRender = true;
     }
     if (needsRender) {
@@ -395,24 +646,40 @@ function tick(now) {
   requestAnimationFrame(tick);
 }
 
-canvas.addEventListener("pointerdown", e => {
-  dragging = true; lastX = e.clientX; lastY = e.clientY;
-  canvas.setPointerCapture(e.pointerId);
-});
-canvas.addEventListener("pointermove", e => {
-  if (!dragging) return;
-  const dx = e.clientX - lastX, dy = e.clientY - lastY;
-  lastX = e.clientX; lastY = e.clientY;
-  yaw -= dx * 0.008;
-  pitch = Math.max(-1.48, Math.min(1.48, pitch + dy * 0.008));
-  needsRender = true;
-});
-canvas.addEventListener("pointerup", () => { dragging = false; });
-canvas.addEventListener("wheel", e => {
-  e.preventDefault();
-  dist = Math.max(0.05, Math.min(baseDist * 10, dist * Math.exp(e.deltaY * 0.001)));
-  needsRender = true;
-}, { passive: false });
+function bindCanvasInput(el) {
+  el.addEventListener("pointerdown", e => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    el.setPointerCapture(e.pointerId);
+  });
+  el.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    yaw -= dx * 0.008;
+    pitch = Math.max(-1.48, Math.min(1.48, pitch + dy * 0.008));
+    needsRender = true;
+  });
+  el.addEventListener("pointerup", () => { dragging = false; });
+  el.addEventListener("pointercancel", () => { dragging = false; });
+  el.addEventListener("wheel", e => {
+    e.preventDefault();
+    dist = Math.max(0.05, Math.min(baseDist * 10, dist * Math.exp(e.deltaY * 0.001)));
+    needsRender = true;
+  }, { passive: false });
+}
+
+bindCanvasInput(glCanvas);
+bindCanvasInput(cpuCanvas);
+
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(() => {
+    if (useGpu && hasScene) needsRender = true;
+  }).observe(stage);
+} else {
+  window.addEventListener("resize", () => {
+    if (useGpu && hasScene) needsRender = true;
+  });
+}
 
 playBtn.addEventListener("click", () => {
   playing = !playing;
@@ -425,11 +692,30 @@ modeBtn.addEventListener("click", () => {
   modeBtn.classList.toggle("active", unlit);
   needsRender = true;
 });
+backendBtn.addEventListener("click", () => {
+  if (!glBackend || glBackend.isContextLost()) return;
+  useGpu = !useGpu;
+  syncBackendUi();
+  if (useGpu && hasScene && (!glBackend.hasScene() || !gpuSceneSynced)) {
+    uploadSceneToGpuFromWasm();
+  }
+  if (useGpu && iblLen > 0 && (!glBackend.hasIbl() || !gpuIblSynced)) {
+    uploadIblToGpuFromWasm();
+  } else if (useGpu && iblLen === 0 && glBackend.hasIbl()) {
+    glBackend.disposeIbl();
+    gpuIblSynced = false;
+  }
+  needsRender = true;
+});
 clearIblBtn.addEventListener("click", () => {
   iblEpoch++;
   const oldPtr = iblPtr, oldCap = iblCap;
   iblPtr = 0; iblCap = 0; iblLen = 0; iblName = "";
   freeIfSet(oldPtr, oldCap);
+  gpuIblSynced = false;
+  if (glBackend && !glBackend.isContextLost()) {
+    glBackend.disposeIbl();
+  }
   clearIblBtn.hidden = true;
   clearIblBtn.textContent = "Clear IBL";
   needsRender = true;
@@ -442,8 +728,10 @@ resetBtn.addEventListener("click", () => {
   needsRender = true;
 });
 resSel.addEventListener("change", () => {
+  if (resSel.value === "auto") return;
+  lastCpuResValue = resSel.value;
   const [w, h] = resSel.value.split("x").map(Number);
-  width = w; height = h; needsRender = true;
+  cpuWidth = w; cpuHeight = h; needsRender = true;
 });
 fileInput.addEventListener("change", async () => {
   await handleFiles(fileInput.files);
@@ -489,6 +777,27 @@ async function fetchSameOriginLimited(rawUrl, kind) {
 }
 
 async function init() {
+  if (window.BloodGLBackend && typeof window.BloodGLBackend.createBackend === "function") {
+    glBackend = window.BloodGLBackend.createBackend(glCanvas, {
+      onContextLost: () => {
+        useGpu = false;
+        gpuSceneSynced = false;
+        gpuIblSynced = false;
+        syncBackendUi();
+        showError("WebGL2 context lost — switched to CPU software renderer.");
+      },
+      onContextRestored: () => {
+        const sOk = !hasScene || uploadSceneToGpuFromWasm();
+        const iOk = iblLen <= 0 || uploadIblToGpuFromWasm();
+        if (sOk && iOk) showError("");
+        syncBackendUi();
+        needsRender = true;
+      },
+    });
+  }
+  useGpu = !!(glBackend && !glBackend.isContextLost());
+  syncBackendUi();
+
   try {
     const resp = await fetch("gltf_web_viewer.wasm");
     const bytes = await resp.arrayBuffer();
@@ -499,13 +808,16 @@ async function init() {
     statsPtr = alloc(7 * 8);
     camOutPtr = alloc(11 * 4);
     errPtr = alloc(ERR_CAP);
-    ensureFrameBuf(width, height);
-    statsEl.textContent = `Ready · ${(bytes.byteLength / 1024).toFixed(0)} KB WASM (0 imports)`;
+    ensureFrameBuf(cpuWidth, cpuHeight);
+    const modeLabel = useGpu ? "WebGL2 GPU" : "CPU";
+    statsEl.textContent = `Ready (${modeLabel}) · ${(bytes.byteLength / 1024).toFixed(0)} KB WASM (0 imports)`;
 
     requestAnimationFrame(tick);
 
     const qs = new URLSearchParams(location.search);
     const envUrl = qs.get("env");
+    const demo = qs.get("demo");
+    const mySceneEpoch = demo ? ++sceneEpoch : 0;
     let envOk = true;
     if (envUrl) {
       const myIblEpoch = ++iblEpoch;
@@ -514,9 +826,7 @@ async function init() {
         envOk = fetched ? loadHdrBytes(fetched.bytes, fetched.label) : false;
       }
     }
-    const demo = qs.get("demo");
     if (demo) {
-      const mySceneEpoch = ++sceneEpoch;
       const fetched = await fetchSameOriginLimited(demo, "demo");
       if (mySceneEpoch === sceneEpoch && fetched) {
         packAndLoad("viewer_pack_glb", fetched.bytes, fetched.label, envOk);

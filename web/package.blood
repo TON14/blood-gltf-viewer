@@ -1,6 +1,6 @@
 Package {
     name: "gltf-web-viewer"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "gltf_render" }
         Dep { name: "gltf", source: .Git { url: "https://github.com/TON14/blood-gltf.git", tag: "v0.6.0" } }
@@ -16,6 +16,7 @@ Package {
             "viewer_render_packed",
             "viewer_bake_hdr",
             "viewer_render_packed_ibl",
+            "viewer_eval_pose",
         ]
         common: Link {
             ld_flags: ["--export-memory"]

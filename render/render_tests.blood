@@ -785,3 +785,88 @@ test "security and orientation regressions: multislice KTX2, BIBL radiance/bound
     assert aces_tonemap(std.f32.NAN) == 0.0
     assert aces_tonemap(-5.0) == 0.0
 }
+
+test "unpack_scene_pose matches unpack_scene_meta on animated skinned scene and rejects corrupt BSVN" {
+    let prim = LoadedPrim {
+        positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        uv1: [[0.0, 0.0], [0.5, 0.0], [0.0, 0.5]],
+        colors: [[1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+        joints: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        indices: [0, 1, 2],
+        material: .Some(0),
+    }
+    let scene = LoadedScene {
+        roots: [0],
+        nodes: [
+            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .None, skin: .None, visible: false, children: [2], translation: math.Vec3.new(1.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(0.0, 2.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            // Detached inactive-scene node
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.new(9.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+        ],
+        meshes: [LoadedMesh { prims: [prim] }],
+        skins: [LoadedSkin { joints: [2], ibms: [math.Mat4.from_translation(math.Vec3.new(0.0, -1.0, 0.0))] }],
+        anims: [LoadedAnim {
+            duration: 1.0,
+            channels: [LoadedAnimChannel {
+                target_node: 2, path: .Translation, interp: .Linear,
+                times: [0.0, 1.0], vec3_vals: [[0.0, 2.0, 0.0], [4.0, 2.0, 0.0]], quat_vals: [],
+            }],
+        }],
+        materials: [LoadedMat {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            base_color_tex: .Some(LoadedTexRef { index: 0, tex_coord: 1, transform: .Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.25, 0.5, 1.0]), scale: 1.0 }),
+            metallic_factor: 0.5, roughness_factor: 0.4, mr_tex: .None,
+            normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+            emissive_factor: [0.1, 0.2, 0.3], alpha_mode: .Mask, alpha_cutoff: 0.5,
+            double_sided: true, unlit: false,
+        }],
+        textures: [LoadedTexture { image: 0, sampler: SamplerState.default() }],
+        images: [.Some(TexSpan { offset: 0, w: 1, h: 1 })],
+        tex_atlas: [255, 128, 64, 255],
+        bounds_lo: math.Vec3.ZERO, bounds_hi: math.Vec3.ONE, has_bounds: true,
+        tri_count: 1, tex_decoded: 1, tex_skipped: 0, anim_duration: 1.0,
+    }
+    let packed = pack_scene(move scene)
+    let (full_s, _, _) = unpack_scene_meta(packed.view_of())?
+    let pose_s = unpack_scene_pose(packed.view_of())?
+    assert pose_s.meshes.len() == 0 && pose_s.tex_atlas.len() == 0
+    let (w0, v0) = evaluate_world_matrices_and_vis(full_s, .Some(0), 0.5)
+    let (w1, v1) = evaluate_world_matrices_and_vis(pose_s, .Some(0), 0.5)
+    assert w0.len() == w1.len() && v0.len() == v1.len()
+    for i in 0..w0.len() {
+        assert v0[i] == v1[i]
+        assert (w0[i].w_axis.x - w1[i].w_axis.x).abs() < 1.0e-5
+        assert (w0[i].w_axis.y - w1[i].w_axis.y).abs() < 1.0e-5
+    }
+    assert v1[0] && !v1[1] && !v1[2] && !v1[3]
+    let j0 = evaluate_joint_matrices(full_s, w0.view_of(), 0)
+    let j1 = evaluate_joint_matrices(pose_s, w1.view_of(), 0)
+    assert j0.len() == 1 && j1.len() == 1
+    assert (j0[0].w_axis.x - 3.0).abs() < 1.0e-5
+    assert (j1[0].w_axis.x - j0[0].w_axis.x).abs() < 1.0e-5
+    assert (j1[0].w_axis.y - 1.0).abs() < 1.0e-5
+
+    // Reject truncated and trailing BSVN bytes
+    assert (try { unpack_scene_pose(packed.view_of()[0..(packed.len() - 1)])? }).is_err()
+    let trail = packed.clone(); trail.push(0x42)
+    assert (try { unpack_scene_pose(trail.view_of())? }).is_err()
+
+    // Reject corrupt texture.sampler.nearest bool tag (layout end: atlas[4] + atlas_len[8] + span[17] + tex_nearest[1] = 30 B from end)
+    let bad_near = packed.clone()
+    let bn_off = bad_near.len() - 30
+    assert bad_near[bn_off] == 0
+    bad_near[bn_off] = 2
+    assert (try { unpack_scene_pose(bad_near.view_of())? }).is_err()
+
+    // Reject OOB TexSpan (span.offset at end - 4 - 8 - 16 = end - 28)
+    let bad_span = packed.clone()
+    let bs_off = bad_span.len() - 28
+    let bsv = bad_span.view_of_mut()
+    std.bytes.store_u32_le_slice(mut bsv, bs_off, 1)
+    assert (try { unpack_scene_pose(bad_span.view_of())? }).is_err()
+}

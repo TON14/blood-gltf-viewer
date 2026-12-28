@@ -1,6 +1,6 @@
 Package {
     name: "gltf_render"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "gltf", source: .Git { url: "https://github.com/TON14/blood-gltf.git", tag: "v0.6.0" } }
         Dep { name: "hdr", source: .Git { url: "https://github.com/TON14/blood-hdr.git", tag: "v0.1.0" } }
