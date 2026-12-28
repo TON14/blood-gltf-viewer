@@ -1201,12 +1201,22 @@ test "parallel scanline-band raster matches sequential bit-for-bit across opaque
     }
 }
 
+priv fn orbit_cam(yaw: f32, pitch: f32, dist: f32) -> Camera {
+    let cp = std.f32.cos(pitch)
+    let eye = math.Vec3.new(
+        std.f32.sin(yaw) * cp * dist,
+        std.f32.sin(pitch) * dist,
+        std.f32.cos(yaw) * cp * dist,
+    )
+    Camera { eye, target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.9, znear: 0.25, zfar: 20.0 }
+}
+
 priv fn check_par_seq_trial(scene: LoadedScene, mut t: std.Tape, mutant_yaw_bias: f32, mutant_flip_depth_lsb: bool) -> bool needs { std.tasks.Tasks } {
-    let yaw = (t.uint_span(0, 240).to_f32() - 120.0) / 100.0
-    let pitch = (t.uint_span(0, 160).to_f32() - 80.0) / 100.0
+    let yaw = (t.uint_span(0, 160).to_f32() - 80.0) / 100.0
+    let pitch = (t.uint_span(0, 90).to_f32() - 45.0) / 100.0
     let band_h = t.uint_span(1, 13).to_u32()
-    let cam_s = default_camera(scene, yaw, pitch, 2.2, 0.785398)
-    let cam_p = default_camera(scene, yaw + mutant_yaw_bias, pitch, 2.2, 0.785398)
+    let cam_s = orbit_cam(yaw, pitch, 1.8)
+    let cam_p = orbit_cam(yaw + mutant_yaw_bias, pitch, 1.8)
     let cfg = RenderConfig.default()
     let fb_s = try { Framebuffer.new(32, 24)? }
     let fb_p = try { Framebuffer.new(32, 24)? }
@@ -1224,7 +1234,7 @@ priv fn check_par_seq_trial(scene: LoadedScene, mut t: std.Tape, mutant_yaw_bias
                     non_bg = non_bg + 1
                 }
             }
-            let ok = s.stats.drawn_tris > 0 && non_bg > 0 && s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
+            let ok = s.stats.drawn_tris > 0 && s.stats.culled_tris > 0 && non_bg > 0 && s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
             if ok {
                 for i in 0..s.pixels.len() {
                     if s.pixels[i] != p.pixels[i] { ok = false; break }
@@ -1242,17 +1252,120 @@ priv fn check_par_seq_trial(scene: LoadedScene, mut t: std.Tape, mutant_yaw_bias
 }
 
 priv fn make_par_seq_prop_scene() -> LoadedScene {
+    // Prim 0: single-sided, tangentless, normal-mapped opaque quad (lazy cotangent frame)
+    // plus one deliberately back-facing triangle (exercises single-sided backface culling).
     let p_op = LoadedPrim {
-        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.6, 0.1], [-0.4, 0.4, -0.3]],
-        normals: [[0.0, 0.0, 1.0], [0.2, 0.1, 0.9], [-0.1, 0.3, 0.9], [0.0, 0.0, 1.0]],
-        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
-        indices: [0, 1, 2, 0, 2, 3],
+        positions: [
+            [-0.55, -0.5, -0.15], [0.55, -0.5, -0.15], [0.45, 0.55, -0.05], [-0.45, 0.45, -0.25],
+            [-0.3, -0.3, -0.2], [0.3, -0.3, -0.2], [0.0, 0.3, -0.2],
+        ],
+        normals: [
+            [0.0, 0.0, 1.0], [0.2, 0.1, 0.9], [-0.1, 0.3, 0.9], [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0],
+        ],
+        tangents: [],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+        uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3, 4, 6, 5],
         morph_targets: [],
         material: .Some(0),
     }
-    let ds_mat = solid_mat(0.6, 0.7, 0.3, 1.0, .Opaque, false)
-    ds_mat.double_sided = true
-    make_test_scene([p_op], [move ds_mat])
+    // Prim 1: alpha-masked textured quad (.Mask)
+    let p_mask = LoadedPrim {
+        positions: [[-0.4, -0.35, 0.05], [0.4, -0.35, 0.05], [0.4, 0.35, 0.05], [-0.4, 0.35, 0.05]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(1),
+    }
+    // Prim 2: translucent quad (.Blend)
+    let p_blend = LoadedPrim {
+        positions: [[-0.35, -0.45, 0.25], [0.35, -0.45, 0.25], [0.35, 0.45, 0.25], [-0.35, 0.45, 0.25]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(2),
+    }
+    // Prim 3: opaque triangle straddling znear relative to orbit_cam(..., 1.8) (clipped_opaque path)
+    let p_clip = LoadedPrim {
+        positions: [[-1.5, -1.0, 2.4], [1.5, -1.0, 2.4], [0.0, 1.4, -0.6]],
+        normals: [[0.0, 0.5, 0.85], [0.0, 0.5, 0.85], [0.0, 0.5, 0.85]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2],
+        morph_targets: [],
+        material: .Some(3),
+    }
+    // Mesh 1 (on mirrored node 1 -> batch_id > 0, flip_winding == true, tangentless normal map)
+    let p_mirror = LoadedPrim {
+        positions: [[0.05, -0.25, 0.15], [0.55, -0.25, 0.15], [0.3, 0.35, 0.2]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+        uv1: [], colors: [], joints: [], weights: [],
+        // Reversed winding in local space so negative X scale flips it to front-facing
+        indices: [0, 2, 1],
+        morph_targets: [],
+        material: .Some(0),
+    }
+
+    let op_norm_mat = LoadedMat {
+        base_color_factor: [0.65, 0.72, 0.35, 1.0], base_color_tex: .None,
+        metallic_factor: 0.2, roughness_factor: 0.5, mr_tex: .None,
+        normal_tex: .Some(LoadedTexRef { index: 1, tex_coord: 0, transform: .None, scale: 1.0 }),
+        occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: .Opaque, alpha_cutoff: 0.5,
+        double_sided: false, unlit: false,
+    }
+    let mask_mat = LoadedMat {
+        base_color_factor: [0.95, 0.85, 0.2, 1.0],
+        base_color_tex: .Some(LoadedTexRef { index: 0, tex_coord: 0, transform: .None, scale: 1.0 }),
+        metallic_factor: 0.0, roughness_factor: 0.7, mr_tex: .None,
+        normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: .Mask, alpha_cutoff: 0.5,
+        double_sided: true, unlit: false,
+    }
+    let blend_mat = solid_mat(0.2, 0.65, 0.95, 0.45, .Blend, false)
+    let clip_mat = solid_mat(0.85, 0.35, 0.25, 1.0, .Opaque, false)
+    clip_mat.double_sided = true
+
+    LoadedScene {
+        roots: [0, 1],
+        nodes: [
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
+            LoadedNode { mesh: .Some(1), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.new(-1.0, 1.0, 1.0), matrix: .None, weights: [] },
+        ],
+        meshes: [
+            LoadedMesh { weights: [], prims: [p_op, p_mask, p_blend, p_clip] },
+            LoadedMesh { weights: [], prims: [p_mirror] },
+        ],
+        skins: [], anims: [],
+        materials: [move op_norm_mat, move mask_mat, move blend_mat, move clip_mat],
+        textures: [
+            LoadedTexture { image: 0, sampler: SamplerState { wrap_s: WRAP_CLAMP_TO_EDGE, wrap_t: WRAP_CLAMP_TO_EDGE, nearest: true } },
+            LoadedTexture { image: 1, sampler: SamplerState { wrap_s: WRAP_REPEAT, wrap_t: WRAP_REPEAT, nearest: true } },
+        ],
+        images: [
+            .Some(TexSpan { offset: 0, w: 2, h: 1 }),
+            .Some(TexSpan { offset: 8, w: 2, h: 2 }),
+        ],
+        // Image 0 (2x1 mask): left opaque green, right transparent; Image 1 (2x2 tilted normal map)
+        tex_atlas: [
+            0, 255, 0, 255, 255, 0, 0, 0,
+            180, 140, 240, 255, 80, 160, 235, 255,
+            140, 80, 240, 255, 200, 190, 220, 255,
+        ],
+        bounds_lo: math.Vec3.new(-1.5, -1.0, -0.6),
+        bounds_hi: math.Vec3.new(1.5, 1.4, 2.4),
+        has_bounds: true,
+        tri_count: 9,
+        tex_decoded: 2,
+        tex_skipped: 0,
+        anim_duration: 0.0,
+    }
 }
 
 test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone" {
@@ -1264,7 +1377,7 @@ test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone"
     }
     let scene = make_par_seq_prop_scene()
     provide { std.tasks.PoolTasks } {
-        verify.property(seed: 777, trials: 12) { mut t =>
+        verify.property(seed: 777, trials: 16) { mut t =>
             check_par_seq_trial(scene, mut t, 0.0, false)
         }
     }
@@ -1273,20 +1386,21 @@ test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone"
 test "verify.breaks: par == seq property catches deliberately broken mutants" {
     let scene = make_par_seq_prop_scene()
     provide { std.tasks.PoolTasks } {
-        let clean = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_clean" }) { mut t =>
+        let clean = verify.check(.{ seed: 777, trials: 16, name: "par_eq_seq_clean" }) { mut t =>
             check_par_seq_trial(scene, mut t, 0.0, false)
         }
         clean.assert_ok()
 
-        let yaw_mutant = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_yaw_mutant" }) { mut t =>
+        let yaw_mutant = verify.check(.{ seed: 777, trials: 16, name: "par_eq_seq_yaw_mutant" }) { mut t =>
             check_par_seq_trial(scene, mut t, 0.05, false)
         }
-        let depth_lsb_mutant = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_depth_lsb_mutant" }) { mut t =>
+        let depth_lsb_mutant = verify.check(.{ seed: 777, trials: 16, name: "par_eq_seq_depth_lsb_mutant" }) { mut t =>
             check_par_seq_trial(scene, mut t, 0.0, true)
         }
+        let opts = verify.BreakOptions { op: .Some("property"), kind: .Some(.Custom("falsified")) }
         verify.assert_all_break([
-            verify.breaks("par_camera_yaw_shift", yaw_mutant, .{}),
-            verify.breaks("par_depth_1ulp_flip", depth_lsb_mutant, .{}),
+            verify.breaks("par_camera_yaw_shift", yaw_mutant, opts),
+            verify.breaks("par_depth_1ulp_flip", depth_lsb_mutant, opts),
         ])
     }
 }
