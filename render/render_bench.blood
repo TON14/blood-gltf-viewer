@@ -201,33 +201,51 @@ priv fn bench_make_scene(grid: u64, tex_dim: u32, joint_count: u64, key_count: u
 }
 
 pub fn bench_pack_scene(mut b: std.perf.Bencher) -> u64 {
-    let ref_scene = bench_make_scene(24, 128, 12, 24)
-    let ref_packed = pack_scene(move ref_scene)
+    let scene = bench_make_scene(24, 128, 12, 24)
+    let ref_packed = pack_scene(scene)
     b.set_bytes_per_iter(ref_packed.len())
     let last: u64 = 0
     while b.step() {
-        let scene = bench_make_scene(24, 128, 12, 24)
-        let packed = pack_scene(move scene)
-        last = packed.len().wrapping_add(packed[0].to_u64()).wrapping_add(packed[packed.len() - 1].to_u64())
+        let packed = pack_scene(scene)
+        let chk = packed.len().wrapping_add(packed[0].to_u64()).wrapping_add(packed[packed.len() - 1].to_u64())
+        last = chk.black_box()
     }
+    let check_packed = pack_scene(scene)
+    assert check_packed.len() == ref_packed.len()
+    for i in 0..ref_packed.len() { assert check_packed[i] == ref_packed[i] }
     last
 }
 
 pub fn bench_unpack_scene_pose(mut b: std.perf.Bencher) -> u64 {
     let scene = bench_make_scene(24, 128, 19, 48)
-    let packed = pack_scene(move scene)
-    b.set_bytes_per_iter(packed.len())
+    let skipped_bytes: u64 = scene.tex_atlas.len()
+    for mesh in scene.meshes {
+        for p in mesh.prims {
+            skipped_bytes = skipped_bytes
+                + p.positions.len() * 12 + p.normals.len() * 12 + p.tangents.len() * 16
+                + p.uv0.len() * 8 + p.uv1.len() * 8 + p.colors.len() * 16
+                + p.joints.len() * 8 + p.weights.len() * 16 + p.indices.len() * 4
+            for mt in p.morph_targets {
+                skipped_bytes = skipped_bytes
+                    + (mt.pos_deltas.len() + mt.nrm_deltas.len() + mt.tan_deltas.len()) * 12
+            }
+        }
+    }
+    let packed = pack_scene(scene)
+    let parsed_bytes = if packed.len() > skipped_bytes { packed.len() - skipped_bytes } else { 0 }
+    b.set_bytes_per_iter(parsed_bytes)
     let last: u64 = 0
     while b.step() {
         let res = try { unpack_scene_pose(packed.view_of())? }
         match res {
             .Ok(pose) => {
-                last = pose.nodes.len()
+                let chk = pose.nodes.len()
                     .wrapping_add(pose.skins.len())
                     .wrapping_add(pose.anims.len())
                     .wrapping_add(pose.tri_count)
+                last = chk.black_box()
             },
-            .Err(_) => last = 0,
+            .Err(_) => { assert false; return 0 },
         }
     }
     last
@@ -248,7 +266,7 @@ pub fn bench_eval_pose(mut b: std.perf.Bencher) -> u64 {
             acc = acc.wrapping_add(std.f32.to_bits(m.w_axis.y).to_u64())
                 .wrapping_add(std.f32.to_bits(m.x_axis.x).to_u64())
         }
-        last = acc
+        last = acc.black_box()
         t = t + 0.033
         if t > 2.0 { t = 0.0 }
     }
@@ -261,14 +279,14 @@ pub fn bench_cpu_pbr_raster(mut b: std.perf.Bencher) -> u64 {
     let ibl_res = try { bake_ibl(hdr_bytes.view_of(), 16, 16, 4, 8)? }
     let ibl = match ibl_res {
         .Ok(e) => e,
-        .Err(_) => return 0,
+        .Err(_) => { assert false; return 0 },
     }
     let w: u32 = 160
     let h: u32 = 120
     let fb_res = try { Framebuffer.new(w, h)? }
     let fb = match fb_res {
         .Ok(f) => f,
-        .Err(_) => return 0,
+        .Err(_) => { assert false; return 0 },
     }
     let cam = Camera {
         eye: math.Vec3.new(0.2, 0.15, 2.3),
@@ -289,7 +307,7 @@ pub fn bench_cpu_pbr_raster(mut b: std.perf.Bencher) -> u64 {
             .wrapping_add(fb.pixels[mid].to_u64() << 16)
             .wrapping_add(fb.pixels[mid + 1].to_u64() << 8)
             .wrapping_add(fb.pixels[mid + 2].to_u64())
-        last = chk
+        last = chk.black_box()
     }
     last
 }

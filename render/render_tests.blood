@@ -349,7 +349,7 @@ test "pack_scene round-trip byte-exact, packed_bounds, and strict validation" {
     assert count_opaque_px(fb1) > 100
     assert fb1.stats.tex_skipped == 3
 
-    let packed = pack_scene(move scene)
+    let packed = pack_scene(scene)
     let (hb, _, _, _, td, ts, _) = packed_bounds(packed.view_of())?
     assert hb && td == 1 && ts == 3
     let fb2 = Framebuffer.new(48, 36)?
@@ -679,7 +679,7 @@ test "BIBL round-trip, validation, constant-white energy conservation, and IBL s
     let fb_ibl = Framebuffer.new(32, 32)?
     render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .Some(warm_env), 1.0, cam, cfg, mut fb_ibl)
 
-    let packed = pack_scene(move scene)
+    let packed = pack_scene(scene)
     let empty_ibl: [u8; 0] = []
     let fb_p_no = Framebuffer.new(32, 32)?
     render_packed_with_ibl(packed.view_of(), empty_ibl, cam, cfg, 1.0, mut fb_p_no)?
@@ -845,7 +845,7 @@ test "unpack_scene_pose matches unpack_scene_meta on animated skinned scene and 
         bounds_lo: math.Vec3.ZERO, bounds_hi: math.Vec3.ONE, has_bounds: true,
         tri_count: 1, tex_decoded: 1, tex_skipped: 0, anim_duration: 1.0,
     }
-    let packed = pack_scene(move scene)
+    let packed = pack_scene(scene)
     let (full_s, _, _) = unpack_scene_meta(packed.view_of())?
     let pose_s = unpack_scene_pose(packed.view_of())?
     assert pose_s.meshes.len() == 0 && pose_s.tex_atlas.len() == 0
@@ -1055,15 +1055,14 @@ test "morph targets: mesh.weights, node.weights override, animated weights, and 
     assert morph_diff > 20
 
     // BSVN v2 round-trip via pack_scene_into matches pack_scene byte-for-byte
-    let packed = pack_scene(move scene)
+    let packed = pack_scene(scene)
     let (u_scene, _, _) = unpack_scene_meta(packed.view_of())?
     let need = packed_scene_len(u_scene)
     assert need == packed.len()
     let short_buf = std.bytes.Bytes.zeroed(8).into_vec()
-    assert pack_scene_into(move u_scene, mut short_buf.view_of_mut()) == -(need.to_i64())
-    let (u_scene2, _, _) = unpack_scene_meta(packed.view_of())?
+    assert pack_scene_into(u_scene, mut short_buf.view_of_mut()) == -(need.to_i64())
     let direct = std.bytes.Bytes.zeroed(need).into_vec()
-    let written = pack_scene_into(move u_scene2, mut direct.view_of_mut())
+    let written = pack_scene_into(u_scene, mut direct.view_of_mut())
     assert written == need.to_i64()
     for i in 0..packed.len() { assert packed[i] == direct[i] }
     let (u_scene3, _, _) = unpack_scene_meta(direct.view_of())?

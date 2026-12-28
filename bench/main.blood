@@ -95,27 +95,32 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
     if mode == "pack" {
         let len = gltf_render.packed_scene_len(scene)
         let out_buf = std.bytes.Bytes.zeroed(len).into_vec()
+        let warm = gltf_render.pack_scene_into(scene, mut out_buf.view_of_mut())
+        if warm != len.to_i64() {
+            errln("pack_scene_into warmup mismatch: got ${warm}, expected ${len}")
+            return 1
+        }
         let t0 = std.perf.now_ns()
         let last: i64 = 0
         for _ in 0..iters {
-            let s = try {
-                gltf_render.load_glb_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
-            } catch {
-                e => { errln("reload: ${e.message}"); return 1 }
-            }
-            last = gltf_render.pack_scene_into(move s, mut out_buf.view_of_mut())
+            last = gltf_render.pack_scene_into(scene, mut out_buf.view_of_mut())
             if last != len.to_i64() {
                 errln("pack_scene_into byte length mismatch: got ${last}, expected ${len}")
                 return 1
             }
         }
         let t1 = std.perf.now_ns()
+        let h: u64 = 14695981039346656037u64
+        for byte in out_buf.view_of() {
+            h = fnv1a_byte(h, byte)
+        }
+        let _ = h.black_box()
         let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
-        outln("mode=pack bytes=${last} iters=${iters} ms_per_iter=${ms}")
+        outln("mode=pack bytes=${last} iters=${iters} ms_per_iter=${ms} hash=${h}")
         return 0
     }
 
-    let packed = gltf_render.pack_scene(move scene)
+    let packed = gltf_render.pack_scene(scene)
     if mode == "unpack_pose" {
         let _ = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("warmup: ${e.message}"); return 1 } }
         let t0 = std.perf.now_ns()

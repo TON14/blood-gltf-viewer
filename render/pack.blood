@@ -204,7 +204,7 @@ priv fn wr_bytes(mut w: SliceWriter, mut dst: [u8], src: [u8]) {
 
 /// Serializes `scene` directly into caller-owned `out_buf` (`BSVN` v2) with zero
 /// intermediate full-scene `Vec<u8>` copy. Returns `-needed_bytes` if `out_buf` is too small.
-pub fn pack_scene_into(move scene: LoadedScene, mut out_buf: [u8]) -> i64 {
+pub fn pack_scene_into(scene: LoadedScene, mut out_buf: [u8]) -> i64 {
     let need = packed_scene_len(scene)
     if need > out_buf.len() {
         return -(need.to_i64())
@@ -351,7 +351,7 @@ pub fn pack_scene_into(move scene: LoadedScene, mut out_buf: [u8]) -> i64 {
     w.pos.to_i64()
 }
 
-pub fn pack_scene(move scene: LoadedScene) -> Vec<u8> {
+pub fn pack_scene(scene: LoadedScene) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(packed_scene_len(scene))
     out.push_u32_le(PACK_MAGIC)
     out.push_u32_le(PACK_VERSION)

@@ -1220,7 +1220,7 @@ pub fn pack_glb_with_atlas_limit_into(bytes: [u8], limits: gltf.Limits, max_atla
     }
     let (opt, neg_need) = load_glb_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .Some(out_buf.len()))?
     match move opt {
-        .Some(s) => pack_scene_into(move s, mut out_buf),
+        .Some(s) => pack_scene_into(s, mut out_buf),
         .None => neg_need,
     }
 }
@@ -1268,7 +1268,7 @@ pub fn pack_gltf_with_atlas_limit_into(json_bytes: [u8], glb_bin: [u8], limits: 
     }
     let (opt, neg_need) = load_gltf_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .Some(out_buf.len()))?
     match move opt {
-        .Some(s) => pack_scene_into(move s, mut out_buf),
+        .Some(s) => pack_scene_into(s, mut out_buf),
         .None => neg_need,
     }
 }
