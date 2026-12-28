@@ -78,7 +78,7 @@ jobs:
           set -euo pipefail
           if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld clang
+            sudo apt-get install -y lld clang
           fi
           clang --version | head -n 1
           wasm-ld --version | head -n 1
@@ -91,6 +91,11 @@ jobs:
           blood check
           blood lint
           blood test
+          blood test --release
+          blood test --release --guard
+          blood test --release --asan
+          blood test --release --tsan
+          blood test --release --ubsan
 
       - name: Check JavaScript syntax
         run: node --check web/viewer.js web/gl_backend.js
