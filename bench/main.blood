@@ -11,6 +11,39 @@ priv fn errln(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_u32_le(h: u64, v: u32) -> u64 {
+    let a = fnv1a_byte(h, (v & 0xFFu32).to_u8())
+    let b = fnv1a_byte(a, ((v >> 8) & 0xFFu32).to_u8())
+    let c = fnv1a_byte(b, ((v >> 16) & 0xFFu32).to_u8())
+    fnv1a_byte(c, ((v >> 24) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64_le(h: u64, v: u64) -> u64 {
+    let lo = fnv1a_u32_le(h, (v & 0xFFFFFFFFu64).to_u32())
+    fnv1a_u32_le(lo, (v >> 32).to_u32())
+}
+
+priv fn full_frame_hash(fb: gltf_render.Framebuffer) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let px = fb.pixels.view_of()
+    for i in 0..px.len() {
+        h = fnv1a_byte(h, px[i])
+    }
+    let dp = fb.depth.view_of()
+    for i in 0..dp.len() {
+        h = fnv1a_u32_le(h, std.f32.to_bits(dp[i]))
+    }
+    h = fnv1a_u64_le(h, fb.stats.drawn_tris)
+    fnv1a_u64_le(h, fb.stats.culled_tris)
+}
+
 priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() < 5 {
@@ -54,11 +87,8 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
         }
         let t1 = std.perf.now_ns()
         let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
-        let mid = ((h / 2).to_u64() * w.to_u64() + (w / 2).to_u64()) * 4
-        let px_hash = fb.pixels[mid].to_u64()
-            .wrapping_add(fb.pixels[mid + 1].to_u64() << 8)
-            .wrapping_add(fb.pixels[mid + 2].to_u64() << 16)
-        outln("mode=${mode} threads=${std.tasks.Tasks.width()} w=${w} h=${h} iters=${iters} ms_per_iter=${ms} drawn=${fb.stats.drawn_tris} chk=${chk} px=${px_hash}")
+        let fhash = full_frame_hash(fb)
+        outln("mode=${mode} threads=${std.tasks.Tasks.width()} w=${w} h=${h} iters=${iters} ms_per_iter=${ms} drawn=${fb.stats.drawn_tris} culled=${fb.stats.culled_tris} chk=${chk} frame_hash=${fhash}")
         return 0
     }
 
@@ -74,6 +104,10 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
                 e => { errln("reload: ${e.message}"); return 1 }
             }
             last = gltf_render.pack_scene_into(move s, mut out_buf.view_of_mut())
+            if last != len.to_i64() {
+                errln("pack_scene_into byte length mismatch: got ${last}, expected ${len}")
+                return 1
+            }
         }
         let t1 = std.perf.now_ns()
         let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)

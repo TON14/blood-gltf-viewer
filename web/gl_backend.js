@@ -756,6 +756,7 @@ void main() {
     }
 
     const na = r.count(12);
+    let hasMorphAnims = false;
     for (let ai = 0; ai < na; ai++) {
       r.skip(4); // dur
       const nch = r.count(isV2 ? 42 : 34);
@@ -764,6 +765,7 @@ void main() {
         const pk = r.u8();
         const ik = r.u8();
         if (pk > 3 || ik > 2) throw new Error("BSVN invalid animation tag");
+        if (pk === 3) hasMorphAnims = true;
         const nt = r.count(4); r.skip(nt * 4);
         const nv3 = r.count(12); r.skip(nv3 * 12);
         const nq = r.count(16); r.skip(nq * 16);
@@ -847,6 +849,7 @@ void main() {
       totalJoints,
       animCount: na,
       animDuration,
+      hasMorphAnims,
       materials,
       textures,
       images,
@@ -1433,7 +1436,12 @@ void main() {
             let morphHasNrm = 0;
             let morphHasTan = 0;
             if (p.morphTargets && p.morphTargets.length > 0 && p.npos > 0) {
-              morphCount = Math.min(p.morphTargets.length, MAX_MORPH_TARGETS);
+              if (p.morphTargets.length > MAX_MORPH_TARGETS) {
+                const msg = `morph target count (${p.morphTargets.length}) exceeds WebGL2 limit (${MAX_MORPH_TARGETS}); falling back to CPU`;
+                if (typeof console !== "undefined" && typeof console.warn === "function") console.warn(msg);
+                throw new Error(msg);
+              }
+              morphCount = p.morphTargets.length;
               for (let ti = 0; ti < morphCount; ti++) {
                 if (p.morphTargets[ti].nrmDeltas.length === p.npos * 3) morphHasNrm = 1;
                 if (p.morphTargets[ti].tanDeltas.length === p.npos * 3) morphHasTan = 1;
@@ -1469,6 +1477,7 @@ void main() {
               }
               morphTex = gl.createTexture();
               morphTexs.push(morphTex);
+              drainGlErrors();
               gl.activeTexture(gl.TEXTURE7);
               gl.bindTexture(gl.TEXTURE_2D, morphTex);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1477,6 +1486,9 @@ void main() {
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
               gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, MORPH_TEX_WIDTH, rows, 0, gl.RGBA, gl.FLOAT, mdata);
               gl.activeTexture(gl.TEXTURE0);
+              if (drainGlErrors()) {
+                throw new Error("failed to allocate RGBA32F morph delta texture (GL error / OOM); falling back to CPU");
+              }
             }
             triCount += Math.floor(p.indices.length / 3);
             gpuPrims[pi] = {
@@ -1504,6 +1516,7 @@ void main() {
         // Prebuild static draw list grouped by pass (opaque/mask vs blend)
         const opaqueList = [];
         const blendList = [];
+        let totalMorphWeights = 0;
         for (let ni = 0; ni < parsed.nodes.length; ni++) {
           const node = parsed.nodes[ni];
           if (node.mesh === null || !Number.isFinite(node.mesh) || node.mesh >= gpuMeshes.length) continue;
@@ -1511,11 +1524,15 @@ void main() {
             ? parsed.skins[node.skin]
             : null;
           const prims = gpuMeshes[node.mesh];
+          const mw = parsed.meshWeights[node.mesh] || [];
+          let nodeMaxMorph = Math.max(node.weights ? node.weights.length : 0, mw.length);
           for (let pi = 0; pi < prims.length; pi++) {
+            if (prims[pi].morphCount > nodeMaxMorph) nodeMaxMorph = prims[pi].morphCount;
             const item = { nodeIdx: ni, skinInfo, prim: prims[pi], distSq: 0 };
             if (prims[pi].mat.alphaMode === 2) blendList.push(item);
             else opaqueList.push(item);
           }
+          totalMorphWeights += nodeMaxMorph;
         }
 
         // Atomic swap: dispose old scene only after new GPU resources succeed
@@ -1531,6 +1548,8 @@ void main() {
           skins: parsed.skins,
           nodeCount: parsed.nodes.length,
           totalJoints: parsed.totalJoints,
+          totalMorphWeights,
+          hasMorphAnims: !!parsed.hasMorphAnims,
           animCount: parsed.animCount,
           animDuration: parsed.animDuration,
           triCount,
@@ -1542,6 +1561,8 @@ void main() {
         return {
           nodeCount: scene.nodeCount,
           totalJoints: scene.totalJoints,
+          totalMorphWeights: scene.totalMorphWeights,
+          hasMorphAnims: scene.hasMorphAnims,
           animCount: scene.animCount,
           animDuration: scene.animDuration,
           triCount: scene.triCount,
@@ -1685,7 +1706,7 @@ void main() {
       gl.activeTexture(gl.TEXTURE0);
     }
 
-    function drawItem(item, nodeMats, nodeVis, uploadJointsActive) {
+    function drawItem(item, nodeMats, nodeVis, uploadJointsActive, morphOffsets, morphWeights) {
       const ni = item.nodeIdx;
       if (!nodeVis[ni]) return 0;
       const prim = item.prim;
@@ -1703,13 +1724,23 @@ void main() {
       gl.uniform1i(u.u_jointCount, useSkin ? item.skinInfo.jointCount : 0);
 
       const nodeRec = scene.nodes[ni];
-      const activeWeights = (nodeRec.weights && nodeRec.weights.length > 0) ? nodeRec.weights : prim.meshWeights;
+      let activeWeights = (nodeRec.weights && nodeRec.weights.length > 0) ? nodeRec.weights : prim.meshWeights;
+      if (morphOffsets && morphWeights && ni + 1 < morphOffsets.length) {
+        const ws = morphOffsets[ni];
+        const we = morphOffsets[ni + 1];
+        if (we > ws && we <= morphWeights.length) {
+          activeWeights = morphWeights.subarray(ws, we);
+        }
+      }
       const useMorph = prim.morphTex !== null && prim.morphCount > 0 && activeWeights && activeWeights.length > 0;
       gl.activeTexture(gl.TEXTURE7);
       gl.bindTexture(gl.TEXTURE_2D, useMorph ? prim.morphTex : zeroMorphTex);
       gl.bindSampler(7, null);
       if (useMorph) {
-        const mc = Math.min(prim.morphCount, activeWeights.length, MAX_MORPH_TARGETS);
+        if (prim.morphCount > MAX_MORPH_TARGETS || activeWeights.length > MAX_MORPH_TARGETS) {
+          throw new Error(`morph target weight count exceeds WebGL2 limit (${Math.max(prim.morphCount, activeWeights.length)} > ${MAX_MORPH_TARGETS})`);
+        }
+        const mc = Math.min(prim.morphCount, activeWeights.length);
         morphWeightsBuf.fill(0);
         for (let k = 0; k < mc; k++) morphWeightsBuf[k] = activeWeights[k];
         gl.uniform1i(u.u_morphCount, mc);
@@ -1755,7 +1786,7 @@ void main() {
 
     function render(params) {
       if (lost || !scene || !prog) return 0;
-      const { w, h, eye, target, yfov, znear, zfar, unlit, nodeMats, nodeVis, jointMats, iblIntensity } = params;
+      const { w, h, eye, target, yfov, znear, zfar, unlit, nodeMats, nodeVis, jointMats, morphOffsets, morphWeights, iblIntensity } = params;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -1827,7 +1858,7 @@ void main() {
 
       // Pass 1: OPAQUE + MASK
       for (let i = 0; i < scene.opaqueList.length; i++) {
-        drawnTris += drawItem(scene.opaqueList[i], nodeMats, nodeVis, hasJoints);
+        drawnTris += drawItem(scene.opaqueList[i], nodeMats, nodeVis, hasJoints, morphOffsets, morphWeights);
       }
 
       // Pass 2: BLEND (sorted back-to-front by transformed primitive center)
@@ -1857,7 +1888,7 @@ void main() {
         gl.enable(gl.BLEND);
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         for (let i = 0; i < bl.length; i++) {
-          drawnTris += drawItem(bl[i], nodeMats, nodeVis, hasJoints);
+          drawnTris += drawItem(bl[i], nodeMats, nodeVis, hasJoints, morphOffsets, morphWeights);
         }
         gl.depthMask(true);
         gl.disable(gl.BLEND);

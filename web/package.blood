@@ -17,6 +17,7 @@ Package {
             "viewer_bake_hdr",
             "viewer_render_packed_ibl",
             "viewer_eval_pose",
+            "viewer_eval_morph_weights",
         ]
         common: Link {
             ld_flags: ["--export-memory"]

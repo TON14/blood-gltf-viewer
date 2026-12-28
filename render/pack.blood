@@ -934,13 +934,19 @@ pub fn unpack_scene_pose(b: [u8]) -> LoadedScene fails { Error } {
         nodes.push(LoadedNode { mesh, skin, visible, children: move children, translation, rotation, scale, matrix, weights: move weights })
     }
 
-    // Skip mesh geometry arrays without allocating vertex/index/delta buffers
+    // Skip mesh geometry arrays without allocating vertex/index/delta buffers;
+    // retain compact morph metadata stubs ONLY when a scene actually uses morph targets
+    // so `evaluate_morph_weights` works identically on `unpack_scene_pose` scenes while
+    // non-morphed scenes keep `meshes: []` with zero allocation.
     let mesh_min: u64 = if is_v2 { 16 } else { 8 }
     let prim_min: u64 = if is_v2 { 81 } else { 73 }
     let nm = rd_count(mut r, b, mesh_min)?
+    let morph_meshes: Vec<LoadedMesh> = []
+    let has_any_morph = false
     for _ in 0..nm {
-        if is_v2 { rd_skip(mut r, b, 4)? } // mesh.weights
+        let mesh_weights: Vec<f32> = if is_v2 { rd_f32_vec(mut r, b)? } else { [] }
         let np = rd_count(mut r, b, prim_min)?
+        let max_nmt: u64 = 0
         for _ in 0..np {
             let _ = rd_opt_u64(mut r, b)?
             rd_skip(mut r, b, 12)? // positions
@@ -954,6 +960,7 @@ pub fn unpack_scene_pose(b: [u8]) -> LoadedScene fails { Error } {
             rd_skip(mut r, b, 4)?  // indices
             if is_v2 {
                 let nmt = rd_count(mut r, b, 24)?
+                if nmt > max_nmt { max_nmt = nmt }
                 for _ in 0..nmt {
                     rd_skip(mut r, b, 12)? // pos_deltas
                     rd_skip(mut r, b, 12)? // nrm_deltas
@@ -961,6 +968,21 @@ pub fn unpack_scene_pose(b: [u8]) -> LoadedScene fails { Error } {
                 }
             }
         }
+        if mesh_weights.len() > 0 || max_nmt > 0 { has_any_morph = true }
+        let stub_prims: Vec<LoadedPrim> = []
+        if max_nmt > 0 {
+            let stub_targets: Vec<LoadedMorphTarget> = Vec.with_capacity<LoadedMorphTarget>(max_nmt)
+            for _ in 0..max_nmt {
+                stub_targets.push(LoadedMorphTarget { pos_deltas: [], nrm_deltas: [], tan_deltas: [] })
+            }
+            stub_prims.push(LoadedPrim {
+                positions: [], normals: [], tangents: [], uv0: [], uv1: [],
+                colors: [], joints: [], weights: [], indices: [],
+                morph_targets: move stub_targets,
+                material: .None,
+            })
+        }
+        morph_meshes.push(LoadedMesh { weights: move mesh_weights, prims: move stub_prims })
     }
 
     let nsk = rd_count(mut r, b, 16)?
@@ -1068,7 +1090,7 @@ pub fn unpack_scene_pose(b: [u8]) -> LoadedScene fails { Error } {
     LoadedScene {
         roots: move roots,
         nodes: move nodes,
-        meshes: [],
+        meshes: if has_any_morph { move morph_meshes } else { [] },
         skins: move skins,
         anims: move anims,
         materials: [],

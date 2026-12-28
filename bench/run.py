@@ -127,6 +127,9 @@ def parse_kv(line: str) -> dict:
     out = {}
     for m in re.finditer(r"([a-z_]+)=([-0-9.eE+a-z]+)", line):
         k, v = m.group(1), m.group(2)
+        if k == "frame_hash":
+            out[k] = v
+            continue
         try:
             out[k] = float(v) if ("." in v or "e" in v.lower()) else int(v)
         except ValueError:
@@ -212,7 +215,9 @@ def main() -> int:
             if seq_r.returncode != 0:
                 raise RuntimeError(f"seq bench failed for {name}: {seq_r.stderr or seq_r.stdout}")
             seq_kv = parse_kv(seq_r.stdout.strip())
-            seq_px = seq_kv.get("px")
+            seq_hash = seq_kv.get("frame_hash")
+            if not seq_hash or "drawn" not in seq_kv or "culled" not in seq_kv:
+                raise RuntimeError(f"seq bench missing frame_hash/drawn/culled on {name}: {seq_r.stdout!r}")
             entry = {"seq": seq_kv, "par": {}}
             for th in threads:
                 env = dict(os.environ, BLOOD_THREADS=str(th))
@@ -220,20 +225,31 @@ def main() -> int:
                 if pr.returncode != 0:
                     raise RuntimeError(f"par({th}T) bench failed for {name}: {pr.stderr or pr.stdout}")
                 pkv = parse_kv(pr.stdout.strip())
-                if pkv.get("px") != seq_px or pkv.get("drawn") != seq_kv.get("drawn"):
-                    raise RuntimeError(f"par({th}T) mismatch vs seq on {name}: {pkv} vs {seq_kv}")
+                par_hash = pkv.get("frame_hash")
+                if (
+                    not par_hash
+                    or par_hash != seq_hash
+                    or pkv.get("drawn") != seq_kv.get("drawn")
+                    or pkv.get("culled") != seq_kv.get("culled")
+                ):
+                    raise RuntimeError(f"par({th}T) full-frame mismatch vs seq on {name}: {pkv} vs {seq_kv}")
                 pkv["speedup_vs_seq"] = round(seq_kv["ms_per_iter"] / pkv["ms_per_iter"], 3) if pkv["ms_per_iter"] > 0 else 0.0
                 entry["par"][str(th)] = pkv
             scaling[name] = entry
 
             ur = run_cmd([bench_bin, full, str(w), str(h), "20", "unpack_pose"])
+            if ur.returncode != 0:
+                raise RuntimeError(f"unpack_pose bench failed for {name} (rc={ur.returncode}): {(ur.stdout + ur.stderr).strip()}")
             er = run_cmd([bench_bin, full, str(w), str(h), "50", "eval_pose"])
+            if er.returncode != 0:
+                raise RuntimeError(f"eval_pose bench failed for {name} (rc={er.returncode}): {(er.stdout + er.stderr).strip()}")
             bsvn_native[name] = {
-                "unpack_pose": parse_kv(ur.stdout.strip()) if ur.returncode == 0 else {"error": ur.stderr},
-                "eval_pose": parse_kv(er.stdout.strip()) if er.returncode == 0 else {"error": er.stderr},
+                "unpack_pose": parse_kv(ur.stdout.strip()),
+                "eval_pose": parse_kv(er.stdout.strip()),
             }
 
     blood_ver = run_cmd(["blood", "--version"]).stdout.strip().splitlines()[0]
+    import_count = int(imp_info["import_count"])
     report = {
         "schema": "blood-bench-v1",
         "repo": "TON14/blood-gltf-viewer",
@@ -242,7 +258,7 @@ def main() -> int:
         "wasm": {
             "raw_bytes": imp_info["raw_bytes"],
             "gzip_bytes": imp_info["gzip_bytes"],
-            "imports": imp_info["imports"],
+            "imports": import_count,
             "sections": imp_info["sections"],
             "node_v8": wasm_data["models"],
         },
@@ -251,7 +267,7 @@ def main() -> int:
     }
 
     print(f"\n=== blood-gltf-viewer Benchmarks ({blood_ver}) ===")
-    print(f"WASM: raw={imp_info['raw_bytes']} B, gzip-9={imp_info['gzip_bytes']} B, imports={imp_info['imports']}")
+    print(f"WASM: raw={imp_info['raw_bytes']} B, gzip-9={imp_info['gzip_bytes']} B, imports={import_count}")
     print("\nNode.js V8 WASM (fresh instance per model):")
     for m in wasm_data["models"]:
         print(

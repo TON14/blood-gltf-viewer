@@ -1038,6 +1038,22 @@ test "morph targets: mesh.weights, node.weights override, animated weights, and 
     let mw_anim = evaluate_morph_weights(scene, .Some(0), 0.25)
     assert (mw_anim[0][0] - 0.25).abs() < 1.0e-5
 
+    // Verify rendered morphed frame differs from rest pose
+    let cam_m = default_camera(scene, 0.3, 0.25, 2.2, 0.785398)
+    let cfg_rest = RenderConfig.default()
+    cfg_rest.anim_index = .Some(0); cfg_rest.time_sec = 0.0
+    let cfg_morphed = RenderConfig.default()
+    cfg_morphed.anim_index = .Some(0); cfg_morphed.time_sec = 1.0
+    let fb_rest = Framebuffer.new(32, 32)?
+    let fb_morph = Framebuffer.new(32, 32)?
+    render_scene(scene, cam_m, cfg_rest, mut fb_rest)
+    render_scene(scene, cam_m, cfg_morphed, mut fb_morph)
+    let morph_diff: u64 = 0
+    for i in 0..fb_rest.pixels.len() {
+        if fb_rest.pixels[i] != fb_morph.pixels[i] { morph_diff = morph_diff + 1 }
+    }
+    assert morph_diff > 20
+
     // BSVN v2 round-trip via pack_scene_into matches pack_scene byte-for-byte
     let packed = pack_scene(move scene)
     let (u_scene, _, _) = unpack_scene_meta(packed.view_of())?
@@ -1054,7 +1070,21 @@ test "morph targets: mesh.weights, node.weights override, animated weights, and 
     assert u_scene3.meshes[0].weights.len() == 1 && (u_scene3.meshes[0].weights[0] - 0.5).abs() < 1.0e-5
     assert u_scene3.nodes[0].weights.len() == 1 && (u_scene3.nodes[0].weights[0] - 1.0).abs() < 1.0e-5
     assert u_scene3.meshes[0].prims[0].morph_targets.len() == 1
+    let mt3 = u_scene3.meshes[0].prims[0].morph_targets[0]
+    assert (mt3.pos_deltas[2][1] - 1.0).abs() < 1.0e-5
+    assert (mt3.nrm_deltas[0][2] - 0.5).abs() < 1.0e-5
+    assert (mt3.tan_deltas[1][1] - 0.2).abs() < 1.0e-5
     assert u_scene3.anims[0].channels[0].weight_vals.len() == 2
+    assert (u_scene3.anims[0].channels[0].weight_vals[1] - 1.0).abs() < 1.0e-5
+
+    // unpack_scene_pose preserves animated .Weights evaluation without decoding geometry deltas
+    let pose_m = unpack_scene_pose(direct.view_of())?
+    assert pose_m.meshes[0].prims[0].positions.len() == 0
+    assert pose_m.meshes[0].prims[0].morph_targets[0].pos_deltas.len() == 0
+    let pw0 = evaluate_morph_weights(pose_m, .Some(0), 0.15)
+    let pw1 = evaluate_morph_weights(pose_m, .Some(0), 0.85)
+    assert (pw0[0][0] - 0.15).abs() < 1.0e-5
+    assert (pw1[0][0] - 0.85).abs() < 1.0e-5
 }
 
 test "pure-IBL lighting suppresses studio directional lights when studio_lights_with_ibl is false" {
@@ -1103,6 +1133,14 @@ test "parallel scanline-band raster matches sequential bit-for-bit across opaque
         }],
         material: .Some(0),
     }
+    let p_mask = LoadedPrim {
+        positions: [[-0.35, -0.35, 0.05], [0.35, -0.35, 0.05], [0.35, 0.35, 0.05], [-0.35, 0.35, 0.05]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(2),
+    }
     let p_bl = LoadedPrim {
         positions: [[-0.4, -0.4, 0.2], [0.4, -0.4, 0.2], [0.4, 0.4, 0.2], [-0.4, 0.4, 0.2]],
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
@@ -1111,10 +1149,23 @@ test "parallel scanline-band raster matches sequential bit-for-bit across opaque
         morph_targets: [],
         material: .Some(1),
     }
-    let scene = make_test_scene([p_op, p_bl], [
+    let mask_mat = LoadedMat {
+        base_color_factor: [1.0, 1.0, 0.0, 1.0],
+        base_color_tex: .Some(LoadedTexRef { index: 0, tex_coord: 0, transform: .None, scale: 1.0 }),
+        metallic_factor: 0.0, roughness_factor: 0.8, mr_tex: .None,
+        normal_tex: .None, occlusion_tex: .None, emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0], alpha_mode: .Mask, alpha_cutoff: 0.5,
+        double_sided: false, unlit: false,
+    }
+    let scene = make_test_scene([p_op, p_mask, p_bl], [
         solid_mat(0.8, 0.3, 0.2, 1.0, .Opaque, false),
         solid_mat(0.2, 0.7, 0.9, 0.45, .Blend, false),
+        move mask_mat,
     ])
+    // 2x1 alpha-cutout texture: left half opaque green, right half transparent (alpha=0)
+    scene.tex_atlas = [0, 255, 0, 255, 255, 0, 0, 0]
+    scene.images = [.Some(TexSpan { offset: 0, w: 2, h: 1 })]
+    scene.textures = [LoadedTexture { image: 0, sampler: SamplerState { wrap_s: WRAP_CLAMP_TO_EDGE, wrap_t: WRAP_CLAMP_TO_EDGE, nearest: true } }]
     scene.meshes[0].weights = [0.6]
     let cam = default_camera(scene, 0.35, 0.2, 2.3, 0.785398)
     let cfg = RenderConfig.default()
@@ -1124,8 +1175,17 @@ test "parallel scanline-band raster matches sequential bit-for-bit across opaque
     provide { std.tasks.PoolTasks } {
         render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, 7, mut fb_par)
     }
+    assert fb_seq.stats.drawn_tris > 0
     assert fb_seq.stats.drawn_tris == fb_par.stats.drawn_tris
     assert fb_seq.stats.culled_tris == fb_par.stats.culled_tris
+    let non_bg: u64 = 0
+    for i in 0..(64u64 * 48u64) {
+        let p = i * 4
+        if fb_seq.pixels[p] != cfg.bg_rgba[0] || fb_seq.pixels[p + 1] != cfg.bg_rgba[1] || fb_seq.pixels[p + 2] != cfg.bg_rgba[2] {
+            non_bg = non_bg + 1
+        }
+    }
+    assert non_bg > 50
     for i in 0..fb_seq.pixels.len() {
         assert fb_seq.pixels[i] == fb_par.pixels[i]
     }
@@ -1156,10 +1216,12 @@ test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone"
         morph_targets: [],
         material: .Some(0),
     }
-    let scene = make_test_scene([p_op], [solid_mat(0.6, 0.7, 0.3, 1.0, .Opaque, false)])
+    let ds_mat = solid_mat(0.6, 0.7, 0.3, 1.0, .Opaque, false)
+    ds_mat.double_sided = true
+    let scene = make_test_scene([p_op], [move ds_mat])
     verify.property(seed: 777, trials: 12) { mut t =>
-        let yaw = (t.uint_span(0, 628).to_f32() - 314.0) / 100.0
-        let pitch = (t.uint_span(0, 200).to_f32() - 100.0) / 100.0
+        let yaw = (t.uint_span(0, 240).to_f32() - 120.0) / 100.0
+        let pitch = (t.uint_span(0, 160).to_f32() - 80.0) / 100.0
         let band_h = t.uint_span(1, 13).to_u32()
         let cam = default_camera(scene, yaw, pitch, 2.2, 0.785398)
         let cfg = RenderConfig.default()
@@ -1171,7 +1233,14 @@ test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone"
                 provide { std.tasks.PoolTasks } {
                     render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, band_h, mut p)
                 }
-                let ok = s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
+                let non_bg: u64 = 0
+                for i in 0..(32u64 * 24u64) {
+                    let q = i * 4
+                    if s.pixels[q] != cfg.bg_rgba[0] || s.pixels[q + 1] != cfg.bg_rgba[1] || s.pixels[q + 2] != cfg.bg_rgba[2] {
+                        non_bg = non_bg + 1
+                    }
+                }
+                let ok = s.stats.drawn_tris > 0 && non_bg > 0 && s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
                 if ok {
                     for i in 0..s.pixels.len() {
                         if s.pixels[i] != p.pixels[i] { ok = false; break }

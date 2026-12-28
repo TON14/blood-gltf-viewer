@@ -51,8 +51,14 @@ let visPtr = 0;
 let visCap = 0;
 let jointMatsPtr = 0;
 let jointMatsCap = 0;
+let morphOffPtr = 0;
+let morphOffCap = 0;
+let morphWPtr = 0;
+let morphWCap = 0;
 let poseNodeCount = 0;
 let poseJointCount = 0;
+let poseMorphCount = 0;
+let poseHasMorphAnims = false;
 let poseAnimCount = 0;
 let poseReady = false;
 let poseDirty = true;
@@ -186,7 +192,7 @@ function ensureFrameBuf(w, h) {
   }
 }
 
-function ensurePoseBufs(nodeCount, jointCount) {
+function ensurePoseBufs(nodeCount, jointCount, morphCount) {
   const nmNeed = Math.max(16, nodeCount * 16 * 4);
   if (nmNeed > nodeMatsCap) {
     const oldPtr = nodeMatsPtr, oldCap = nodeMatsCap;
@@ -211,8 +217,27 @@ function ensurePoseBufs(nodeCount, jointCount) {
     jointMatsPtr = alloc(jmNeed);
     jointMatsCap = jmNeed;
   }
+  if (morphCount > 0) {
+    const moNeed = Math.max(16, (nodeCount + 1) * 4);
+    if (moNeed > morphOffCap) {
+      const oldPtr = morphOffPtr, oldCap = morphOffCap;
+      morphOffPtr = 0; morphOffCap = 0;
+      freeIfSet(oldPtr, oldCap);
+      morphOffPtr = alloc(moNeed);
+      morphOffCap = moNeed;
+    }
+    const mwNeed = Math.max(16, morphCount * 4);
+    if (mwNeed > morphWCap) {
+      const oldPtr = morphWPtr, oldCap = morphWCap;
+      morphWPtr = 0; morphWCap = 0;
+      freeIfSet(oldPtr, oldCap);
+      morphWPtr = alloc(mwNeed);
+      morphWCap = mwNeed;
+    }
+  }
   poseNodeCount = nodeCount;
   poseJointCount = jointCount;
+  poseMorphCount = morphCount;
 }
 
 function writeBytes(src) {
@@ -230,7 +255,8 @@ function uploadSceneToGpuFromWasm() {
     // Copy slice out of WASM memory only during upload (BSVN parser reads in place)
     const packedView = new Uint8Array(wasm.memory.buffer, scenePtr, sceneLen);
     const info = glBackend.uploadScene(packedView);
-    ensurePoseBufs(info.nodeCount, info.totalJoints);
+    ensurePoseBufs(info.nodeCount, info.totalJoints, info.hasMorphAnims ? info.totalMorphWeights : 0);
+    poseHasMorphAnims = !!info.hasMorphAnims && info.totalMorphWeights > 0;
     poseAnimCount = info.animCount;
     poseReady = false;
     poseDirty = true;
@@ -242,6 +268,8 @@ function uploadSceneToGpuFromWasm() {
     poseReady = false;
     poseNodeCount = 0;
     poseJointCount = 0;
+    poseMorphCount = 0;
+    poseHasMorphAnims = false;
     poseAnimCount = 0;
     gpuSceneSynced = false;
     showError(`WebGL2 scene upload failed (falling back to CPU): ${e.message || e}`);
@@ -529,6 +557,20 @@ function renderGpuFrame() {
       showError(`Pose error: ${readUtf8(errPtr, ERR_CAP) || rc}`, true);
       return;
     }
+    if (poseHasMorphAnims && poseMorphCount > 0 && typeof wasm.viewer_eval_morph_weights === "function") {
+      new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
+      const mrc = wasm.viewer_eval_morph_weights(
+        scenePtr, sceneLen,
+        animIdx, animTime,
+        morphOffPtr, poseNodeCount + 1,
+        morphWPtr, poseMorphCount,
+        errPtr, ERR_CAP,
+      );
+      if (mrc < 0) {
+        showError(`Morph weight error: ${readUtf8(errPtr, ERR_CAP) || mrc}`, true);
+        return;
+      }
+    }
     poseReady = true;
     poseDirty = false;
     jointsDirty = true;
@@ -539,6 +581,12 @@ function renderGpuFrame() {
   const nodeVis = new Uint8Array(wasm.memory.buffer, visPtr, poseNodeCount);
   const jointMats = poseJointCount > 0
     ? new Float32Array(wasm.memory.buffer, jointMatsPtr, poseJointCount * 16)
+    : null;
+  const morphOffsets = (poseHasMorphAnims && poseMorphCount > 0)
+    ? new Uint32Array(wasm.memory.buffer, morphOffPtr, poseNodeCount + 1)
+    : null;
+  const morphWeights = (poseHasMorphAnims && poseMorphCount > 0)
+    ? new Float32Array(wasm.memory.buffer, morphWPtr, poseMorphCount)
     : null;
   const drawn = glBackend.render({
     w: gw,
@@ -553,6 +601,8 @@ function renderGpuFrame() {
     nodeVis,
     jointMats,
     jointsDirty,
+    morphOffsets,
+    morphWeights,
     iblIntensity: 1.0,
   });
   jointsDirty = false;

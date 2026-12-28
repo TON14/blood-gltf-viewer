@@ -260,7 +260,7 @@ priv fn put_mat4_at(mut out: [f32], off: u64, m: math.Mat4) {
 }
 
 /// Evaluates world node matrices, effective visibility flags, and concatenated skin joint matrices
-/// from `BSVN` v1 using pure-Blood `render/animate.blood` helpers (skipping mesh/atlas decoding).
+/// from `BSVN` v1/v2 using pure-Blood `render/animate.blood` helpers (skipping mesh/atlas decoding).
 /// - `anim_idx`: `< 0` for rest pose, else animation index (`>= 0`).
 /// - `out_node_mats`: `nodes.len() * 16` column-major `f32` matrices.
 /// - `out_vis`: `nodes.len()` `u8` flags (`0` hidden / inactive-scene, `1` visible).
@@ -323,6 +323,61 @@ pub fn viewer_eval_pose(
         }
     }
     0
+}
+
+/// Evaluates effective morph target weights per node from `BSVN` v1/v2 using pure-Blood
+/// `render/animate.blood` (`evaluate_morph_weights`), skipping vertex/index/delta/atlas decoding.
+/// - `out_offsets`: `nodes.len() + 1` prefix sums (`node i` weights live in `out_weights[off[i]..off[i+1]]`).
+/// - `out_weights`: flattened `f32` weights for all nodes.
+/// Returns total weights written (`>= 0`) on success, or negative on error.
+@export("viewer_eval_morph_weights")
+pub fn viewer_eval_morph_weights(
+    packed: [u8],
+    anim_idx: i32,
+    time_sec: f32,
+    mut out_offsets: [u32],
+    mut out_weights: [f32],
+    mut err_buf: [u8],
+) -> i32 {
+    if !std.f32.is_finite(time_sec) {
+        let _ = write_err(mut err_buf, "non-finite time_sec parameter")
+        return -1
+    }
+    let res = try {
+        gltf_render.unpack_scene_pose(packed)?
+    }
+    let scene = match res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            let _ = write_err(mut err_buf, e.message)
+            return -2
+        },
+    }
+    let nn = scene.nodes.len()
+    if out_offsets.len() < nn + 1 {
+        let _ = write_err(mut err_buf, "morph offset buffer too small")
+        return -3
+    }
+    let anim_opt: Option<u64> = if anim_idx >= 0 { .Some(anim_idx.to_u64()) } else { .None }
+    let mw = gltf_render.evaluate_morph_weights(scene, anim_opt, time_sec)
+    let total: u64 = 0
+    for ni in 0..nn {
+        total = total + mw[ni].len()
+    }
+    if total > out_weights.len() || total > i32.MAX.to_u64() {
+        let _ = write_err(mut err_buf, "morph weight output buffer too small")
+        return -3
+    }
+    let off: u64 = 0
+    for ni in 0..nn {
+        out_offsets[ni] = off.to_u32()
+        for k in 0..mw[ni].len() {
+            out_weights[off + k] = mw[ni][k]
+        }
+        off = off + mw[ni].len()
+    }
+    out_offsets[nn] = off.to_u32()
+    off.to_i32()
 }
 
 /// Renders one frame from `packed` using optional `BIBL` v1 `ibl_bytes` (empty = analytic fallback).
