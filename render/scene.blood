@@ -1,6 +1,6 @@
 namespace gltf_render
 
-priv const SUPPORTED_EXTENSIONS: [str; 8] = [
+priv const SUPPORTED_EXTENSIONS: [str; 9] = [
     "KHR_texture_transform",
     "KHR_node_visibility",
     "KHR_mesh_quantization",
@@ -9,6 +9,7 @@ priv const SUPPORTED_EXTENSIONS: [str; 8] = [
     "KHR_meshopt_compression",
     "EXT_meshopt_compression",
     "KHR_texture_basisu",
+    "KHR_draco_mesh_compression",
 ]
 
 @derive(Copy)
@@ -796,8 +797,8 @@ pub fn load_glb_with_atlas_limit(bytes: [u8], limits: gltf.Limits, max_atlas_byt
     } catch {
         e => fail Error.new("unsupported required extension: ${e.message}")
     }
-    let buffers = try {
-        gltf.resolve_all_buffers(doc, bin.view_of(), limits)?
+    let (doc, buffers) = try {
+        gltf.resolve_all_buffers_and_draco(move doc, bin.view_of(), limits)?
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }
@@ -867,8 +868,8 @@ pub fn load_gltf_with_atlas_limit(json_bytes: [u8], glb_bin: [u8], limits: gltf.
     } catch {
         e => fail Error.new("unsupported required extension: ${e.message}")
     }
-    let buffers = try {
-        gltf.resolve_all_buffers_with(doc, glb_bin, limits)?
+    let (doc, buffers) = try {
+        gltf.resolve_all_buffers_and_draco_with(move doc, glb_bin, limits)?
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }

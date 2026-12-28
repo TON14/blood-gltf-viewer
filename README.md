@@ -5,7 +5,7 @@
 **Live demo (GitHub Pages):** https://ton14.github.io/blood-gltf-viewer/ (drag & drop any `.glb` or `.gltf` + `.bin`/textures)
 
 Built on:
-- [`TON14/blood-gltf`](https://github.com/TON14/blood-gltf) `v0.6.0` (with built-in pure-Blood [`TON14/blood-meshopt`](https://github.com/TON14/blood-meshopt) `v0.1.0` decompression)
+- [`TON14/blood-gltf`](https://github.com/TON14/blood-gltf) `v0.7.0` (with built-in pure-Blood [`TON14/blood-draco`](https://github.com/TON14/blood-draco) `v0.1.0` and [`TON14/blood-meshopt`](https://github.com/TON14/blood-meshopt) `v0.1.0` decompression)
 - [`TON14/blood-hdr`](https://github.com/TON14/blood-hdr) `v0.1.0` (Radiance `.hdr` decoding + `SH9` diffuse irradiance + GGX prefiltered specular IBL)
 - [`TON14/blood-ktx`](https://github.com/TON14/blood-ktx) `v0.2.0` (`KHR_texture_basisu` KTX2 `UASTC+Zstd` and `ETC1S/BasisLZ` decoding)
 - Blood `0.0.25` first-party `math` and `image` packages
@@ -28,21 +28,26 @@ python3 -m http.server 8765 --directory web
 # open http://127.0.0.1:8765/ (or ?demo=relative/path.glb)
 ```
 
-## Verification (`v0.3.0`)
+## Verification (`v0.4.0`)
 
-### Live Browser — WebGL2 GPU vs Pure-Blood CPU (`127.0.0.1`, 0 console / shader / FBO errors)
+### Draco Support — Node.js WASM Smoke Test (`17 / 18` Khronos Draco assets)
+
+- `blood check`: 0 errors | `blood lint` (`{"lexicon": true}`): 0 findings | `blood test`: **17 / 17 PASS** (hermetic, `caps: []`).
+- `web/gltf_web_viewer.wasm`: **`1,473,079 B` raw / `515,578 B` gzip**, **0 imports** (`+193 KB` raw / `+52 KB` gzip vs `v0.3.0`).
+- **17 / 18** Khronos Draco sample assets pack via `viewer_pack_glb` / `viewer_pack_gltf_bundle`, parse via `web/gl_backend.js` `parseBsvn`, and evaluate finite poses via `viewer_eval_pose` with `0` skipped textures:
+  - `ABeautifulGame.glb` (KTX2 ETC1S + Draco): `11.54 MB` in → `52.29 MB` packed (`33.00 MB` atlas), `573,952` unique / `1,499,072` instanced tris, `33` tex, `831.5 ms` pack (incl. `16 MiB` retry), `285.3 MB` WASM.
+  - `CarConcept.gltf` (KTX2 BasisU + Draco): `3.41 MB` in → `38.26 MB` packed (`28.70 MB` atlas), `213,347` tris, `14` tex, `711.3 ms` pack (incl. retry), `196.7 MB` WASM.
+  - `BoomBox` / `Lantern` / `WaterBottle` (4× 2K PNG + Draco): `64.00 MB` atlas, `306.3–311.3 MB` WASM peak.
+  - `SunglassesKhronos/glTF-Draco/SunglassesKhronos.gltf` fails loudly on required extension `EXT_texture_webp` (not Draco).
+
+### Live Browser — WebGL2 GPU vs Pure-Blood CPU (`v0.3.0` baseline, `127.0.0.1`, 0 console / shader / FBO errors)
 
 | Scene | WebGL2 GPU (native DPR) | Pure-Blood CPU (`480×360`) |
 |---|---|---|
 | `DamagedHelmet.glb` + `hdr_sun_rle.hdr` (`RGBA32F`) | **`1256×726`, `0.2 ms` warm cmd submit** (`20.6 ms` cold, `pose 0.6 ms`) | `62.1 ms (16 fps)` |
 | `CesiumMan.glb` (animated GPU skinning) | **`910×1080`, `0.1–0.3 ms`**, `pose 0.1–0.2 ms`, `33.6 MB WASM` | `8.2–9.1 ms (110–122 fps)` |
 
-*(Note: GPU `ms` measures JS WebGL2 command submission, not GPU timer queries; visual colors, cyan sky reflection, and warm ground bounce match the CPU reference with zero double-sRGB washout.)*
-
-### WASM Build (`gltf_web_viewer.wasm`, `1,279,849 B` raw / **`463,399 B` gzip**, **0 imports**)
-
-- New export `viewer_eval_pose` evaluates animation, node visibility, and skinning matrices in pure Blood (`CesiumMan`: `0.26 ms` warm, `19/19` joints; `DamagedHelmet`: `0.03 ms`).
-- `blood check`: 0 errors | `blood lint` (`{"lexicon": true}`): 0 findings | `blood test`: **16 / 16 PASS** (hermetic, `caps: []`) | Round-2 adversarial review: **`PASS`** (0 High, 0 Medium).
+*(Note: GPU `ms` measures JS WebGL2 command submission, not GPU timer queries; visual colors, cyan sky reflection, and warm ground bounce match the CPU reference with zero double-sRGB washout. `viewer_eval_pose` evaluates animation, node visibility, and skinning matrices in pure Blood; `v0.3.0` passed Round-2 adversarial review with 0 High, 0 Medium.)*
 
 ### Blender 5.1.2 Headless Visual Oracle (`320×240`, release CPU)
 
@@ -65,7 +70,7 @@ python3 -m http.server 8765 --directory web
 - **Known limits (honest scope):**
   - Offscreen single-sample `RGBA16F` linear FBO disables default-backbuffer MSAA while blending in linear space; fallback without `EXT_color_buffer_float`/`half_float` renders directly to sRGB backbuffer (no double-encoding).
   - `BLEND` pass sorts per primitive (center distance), not per triangle.
-  - `KHR_draco_mesh_compression`, `KHR_materials_transmission`, `KHR_materials_anisotropy`, `KHR_lights_punctual` shading, `EXT_texture_webp`, morph target weights, and `Lines`/`Points` primitives are not yet implemented in the viewer (`blood-draco` is currently being built separately).
+  - `KHR_materials_transmission`, `KHR_materials_anisotropy`, `KHR_lights_punctual` shading, `EXT_texture_webp` (blocks `SunglassesKhronos`), morph target weights, and `Lines`/`Points` primitives are not yet implemented in the viewer.
   - Hard-coded studio directional key/fill lights currently remain layered on top of active IBL (`render/raster.blood` & `web/gl_backend.js`); calibrate `ibl_intensity` accordingly.
   - Peak WASM RAM hits `~423–439 MB` while unpacking 5× 2K `DamagedHelmet` textures (zero per-frame leak).
   - `web/` keeps no global mutable state or `unsafe`, so assets exceeding the `16 MiB` initial packed buffer retry once on load and sample the RGBA8 texture atlas zero-copy in place on the CPU path.

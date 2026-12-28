@@ -870,3 +870,74 @@ test "unpack_scene_pose matches unpack_scene_meta on animated skinned scene and 
     std.bytes.store_u32_le_slice(mut bsv, bs_off, 1)
     assert (try { unpack_scene_pose(bad_span.view_of())? }).is_err()
 }
+
+priv fn make_test_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let jb = std.bytes.of_str(json)
+    let jpad = (4 - (jb.len() & 3)) & 3
+    let jlen = jb.len() + jpad
+    let bpad = (4 - (bin.len() & 3)) & 3
+    let blen = bin.len() + bpad
+    let total: u64 = 12 + 8 + jlen + if bin.len() > 0 { 8 + blen } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(0x46546C67) // "glTF"
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(jlen.to_u32())
+    out.push_u32_le(0x4E4F534A) // "JSON"
+    out.push_bytes(jb)
+    for _ in 0..jpad { out.push_byte(0x20) }
+    if bin.len() > 0 {
+        out.push_u32_le(blen.to_u32())
+        out.push_u32_le(0x004E4942) // "BIN\0"
+        out.push_bytes(bin)
+        for _ in 0..bpad { out.push_byte(0) }
+    }
+    out.into_vec()
+}
+
+test "KHR_draco_mesh_compression: embedded Draco v2.2 sequential GLB loads and renders" {
+    let dr = std.bytes.Bytes.new()
+    dr.push_str("DRACO")
+    dr.push_byte(2); dr.push_byte(2) // version 2.2
+    dr.push_byte(1)                  // ENC_TYPE_TRIANGULAR_MESH
+    dr.push_byte(0)                  // ENC_METHOD_SEQUENTIAL
+    dr.push_u16_le(0)                // flags
+    dr.push_byte(1)                  // num_faces = 1 (varint)
+    dr.push_byte(3)                  // num_points = 3 (varint)
+    dr.push_byte(1)                  // uncompressed sequential indices
+    dr.push_byte(0); dr.push_byte(1); dr.push_byte(2)
+    dr.push_byte(1)                  // num_decoders
+    dr.push_byte(1)                  // num_attrs
+    dr.push_byte(0)                  // ATT_TYPE_POSITION
+    dr.push_byte(9)                  // DT_FLOAT32
+    dr.push_byte(3)                  // num_components
+    dr.push_byte(0)                  // normalized = false
+    dr.push_byte(7)                  // unique_id = 7 (varint)
+    dr.push_byte(0)                  // SEQ_DEC_GENERIC
+    let coords: [f32; 9] = [0.0, 0.0, 0.0, 2.5, -1.0, 0.0, 0.0, 3.0, 4.0]
+    for i in 0..9 { dr.push_u32_le(std.f32.to_bits(coords[i])) }
+    let dr_len = dr.len()
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"buffers\":[{\"byteLength\":${dr_len}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${dr_len}}],\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[9,9,9],\"max\":[10,10,10]},{\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":7}}}}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}"
+    let glb = make_test_glb(json, dr.view_of())
+    let scene = load_glb_with_atlas_limit(glb.view_of(), gltf.Limits.default(), DEFAULT_MAX_ATLAS_BYTES)?
+    assert scene.tri_count == 1
+    assert scene.meshes.len() == 1 && scene.meshes[0].prims.len() == 1
+    let p = scene.meshes[0].prims[0]
+    assert p.positions.len() == 3 && p.indices.len() == 3
+    assert p.indices[0] == 0 && p.indices[1] == 1 && p.indices[2] == 2
+    assert (p.positions[1][0] - 2.5).abs() < 1.0e-6
+    assert (p.positions[1][1] + 1.0).abs() < 1.0e-6
+    assert (p.positions[2][1] - 3.0).abs() < 1.0e-6
+    assert (p.positions[2][2] - 4.0).abs() < 1.0e-6
+    assert scene.has_bounds
+    assert (scene.bounds_lo.y + 1.0).abs() < 1.0e-5
+    assert (scene.bounds_hi.z - 4.0).abs() < 1.0e-5
+    let fb = Framebuffer.new(32, 32)?
+    render_scene(scene, default_camera(scene, 0.5, 0.2, 2.2, 0.785398), RenderConfig.default(), mut fb)
+    assert count_opaque_px(fb) > 10
+
+    // Negative control: Draco + unsupported required extension still fails loudly
+    let bad_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\",\"EXT_texture_webp\"],\"extensionsRequired\":[\"KHR_draco_mesh_compression\",\"EXT_texture_webp\"]}"
+    let bad_glb = make_test_glb(bad_json, [])
+    assert (try { load_glb_with_atlas_limit(bad_glb.view_of(), gltf.Limits.default(), DEFAULT_MAX_ATLAS_BYTES)? }).is_err()
+}
