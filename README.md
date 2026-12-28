@@ -1,5 +1,7 @@
 # blood-gltf-viewer
 
+[![BloodPkg](https://bloodpkg.org/badge/ton14/blood-gltf-viewer.svg)](https://bloodpkg.org/pkg/ton14/blood-gltf-viewer/)
+
 [![CI](https://github.com/TON14/blood-gltf-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-gltf-viewer/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-gltf-viewer/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-gltf-viewer/actions/workflows/conformance.yml)
 [![Benchmarks](https://github.com/TON14/blood-gltf-viewer/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-gltf-viewer/actions/workflows/benchmarks.yml)
