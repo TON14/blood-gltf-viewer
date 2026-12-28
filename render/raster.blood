@@ -543,12 +543,13 @@ priv fn compute_tri_screen(
         return .None
     }
     let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
-    if area.abs() < 1.0e-5 { return .None }
+    if !std.f32.is_finite(area) || area.abs() < 1.0e-5 { return .None }
     let is_back = if flip_winding { area < 0.0 } else { area > 0.0 }
     if is_back && !double_sided {
         return .None
     }
     let inv_area = 1.0 / area
+    if !std.f32.is_finite(inv_area) { return .None }
     let min_xf = std.f32.min(sx0, std.f32.min(sx1, sx2))
     let max_xf = std.f32.max(sx0, std.f32.max(sx1, sx2))
     let min_yf = std.f32.min(sy0, std.f32.min(sy1, sy2))
@@ -1265,19 +1266,19 @@ priv fn render_scene_with_atlas_ibl_bands(
             let has_tangent = prim.tangents.len() == prim.positions.len() && prim.tangents.len() > 0
             let is_blend = match mat.alpha_mode { .Blend => true, _ => false }
             let np = prim.positions.len()
+            let batch_id = batches.len()
+            let batch_used = false
+            let can_ref_batch = !is_blend && batch_id < CLIPPED_BATCH_FLAG.to_u64()
             let verts: Vec<Vertex> = Vec.with_capacity<Vertex>(np)
-            let screen: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(np)
+            let screen: Vec<[f32; 4]> = if can_ref_batch { Vec.with_capacity<[f32; 4]>(np) } else { [] }
             for vi in 0..np {
                 let v = transform_vertex(prim, vi, wm, nmat, vp, joint_mats.view_of(), morph_w, is_skinned)
-                if !is_blend {
+                if can_ref_batch {
                     screen.push(project_vertex(v.clip, w_f, h_f))
                 }
                 verts.push(move v)
             }
             let ntri = prim.indices.len() / 3
-            let batch_id = batches.len()
-            let batch_used = false
-            let can_ref_batch = !is_blend && batch_id < CLIPPED_BATCH_FLAG.to_u64()
             for ti in 0..ntri {
                 let i0 = prim.indices[ti * 3].to_u64()
                 let i1 = prim.indices[ti * 3 + 1].to_u64()
@@ -1311,7 +1312,7 @@ priv fn render_scene_with_atlas_ibl_bands(
                         }
                     } else {
                         match prepare_tri(fb.w, fb.h, mat, prim.material, a, b, c, has_tangent, flip_winding) {
-                            .Some(pt) => {
+                            .Some(pt) if clipped_opaque.len() <= 0xFFFFFFFFu64 => {
                                 let b0 = std.num.min<u64>(std.num.max<i64>(pt.y0 / bh_i64, 0).to_u64(), max_b)
                                 let b1 = std.num.min<u64>(std.num.max<i64>(pt.y1 / bh_i64, 0).to_u64(), max_b)
                                 let tref = TriRef { batch: CLIPPED_BATCH_FLAG, tri: clipped_opaque.len().to_u32() }
@@ -1321,7 +1322,7 @@ priv fn render_scene_with_atlas_ibl_bands(
                                 }
                                 drawn = drawn + 1
                             },
-                            .None => { culled = culled + 1 },
+                            _ => { culled = culled + 1 },
                         }
                     }
                     continue
@@ -1347,7 +1348,7 @@ priv fn render_scene_with_atlas_ibl_bands(
                         blends.push(BlendTri { sort_z: cz, v0: cv0.clone(), v1: cv1.clone(), v2: cv2.clone(), mat_idx: prim.material, has_tangent, flip_winding })
                     } else {
                         match prepare_tri(fb.w, fb.h, mat, prim.material, cv0, cv1, cv2, has_tangent, flip_winding) {
-                            .Some(pt) => {
+                            .Some(pt) if clipped_opaque.len() <= 0xFFFFFFFFu64 => {
                                 let b0 = std.num.min<u64>(std.num.max<i64>(pt.y0 / bh_i64, 0).to_u64(), max_b)
                                 let b1 = std.num.min<u64>(std.num.max<i64>(pt.y1 / bh_i64, 0).to_u64(), max_b)
                                 let tref = TriRef { batch: CLIPPED_BATCH_FLAG, tri: clipped_opaque.len().to_u32() }
@@ -1357,7 +1358,7 @@ priv fn render_scene_with_atlas_ibl_bands(
                                 }
                                 drawn = drawn + 1
                             },
-                            .None => { culled = culled + 1 },
+                            _ => { culled = culled + 1 },
                         }
                     }
                 }
@@ -1384,11 +1385,12 @@ priv fn render_scene_with_atlas_ibl_bands(
             .None => default_mat(),
         }
         match prepare_tri(fb.w, fb.h, bmat, bt.mat_idx, bt.v0, bt.v1, bt.v2, bt.has_tangent, bt.flip_winding) {
-            .Some(pt) => { blend_tris.push(pt); drawn = drawn + 1 },
-            .None => { culled = culled + 1 },
+            .Some(pt) if blend_tris.len() <= 0xFFFFFFFFu64 => { blend_tris.push(pt); drawn = drawn + 1 },
+            _ => { culled = culled + 1 },
         }
     }
     for ti in 0..blend_tris.len() {
+        if ti > 0xFFFFFFFFu64 { break }
         let b0 = std.num.min<u64>(std.num.max<i64>(blend_tris[ti].y0 / bh_i64, 0).to_u64(), max_b)
         let b1 = std.num.min<u64>(std.num.max<i64>(blend_tris[ti].y1 / bh_i64, 0).to_u64(), max_b)
         let idx_u32 = ti.to_u32()
