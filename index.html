@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>blood-gltf-viewer — Pure Blood CPU PBR (WASM)</title>
+<title>blood-gltf-viewer — Pure Blood WASM + WebGL2</title>
 <style>
   :root {
     --bg: #12151c;
@@ -31,20 +31,28 @@
     background: #222836; color: var(--text); border: 1px solid var(--border);
     padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
   }
-  button:hover, label.btn:hover { border-color: var(--accent); }
+  button:hover:not(:disabled), label.btn:hover { border-color: var(--accent); }
+  button:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
   button.active { background: #1e3754; border-color: var(--accent); }
   select {
     background: #222836; color: var(--text); border: 1px solid var(--border);
     padding: 4px 8px; border-radius: 6px; font-size: 12px;
   }
-  main { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; }
+  main { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 12px; }
   canvas {
-    width: min(92vw, 880px); height: min(80vh, 660px); object-fit: contain;
-    image-rendering: pixelated; cursor: grab; border-radius: 6px;
+    object-fit: contain; cursor: grab; border-radius: 6px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
     background: #181a20;
   }
   canvas:active { cursor: grabbing; }
+  #gl-canvas {
+    width: 100%; height: 100%; max-width: 1920px; max-height: 1080px;
+    image-rendering: auto;
+  }
+  #cpu-canvas {
+    width: min(92vw, 880px); height: min(80vh, 660px);
+    image-rendering: pixelated;
+  }
   #drop-hint {
     position: absolute; inset: 16px; border: 2px dashed var(--border); border-radius: 12px;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -53,13 +61,13 @@
   #drop-hint.drag { border-color: var(--accent); color: var(--text); background: rgba(74, 168, 255, 0.06); }
   #drop-hint.hidden { display: none; }
   #stats {
-    position: absolute; left: 12px; bottom: 12px; padding: 6px 10px;
+    position: absolute; left: 16px; bottom: 16px; padding: 6px 10px;
     background: rgba(18, 21, 28, 0.82); border: 1px solid var(--border);
     border-radius: 6px; font-size: 11px; color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, monospace; pointer-events: none;
   }
   #error {
-    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
     padding: 8px 12px; background: rgba(70, 22, 26, 0.94); border: 1px solid var(--err);
     color: #ffd5d5; border-radius: 6px; font-size: 12px; display: none; max-width: 85%;
   }
@@ -69,11 +77,12 @@
 <body>
 <header>
   <h1>blood-gltf-viewer</h1>
-  <span class="badge">100% Pure Blood · WASM · 0 imports</span>
+  <span id="backend-badge" class="badge">WebGL2 GPU · Pure Blood WASM · 0 imports</span>
   <div class="controls">
     <label class="btn" for="file-input">Open .glb / .gltf+ / .hdr</label>
     <input id="file-input" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,.hdr" />
     <select id="res-select" title="Render resolution">
+      <option value="auto" hidden>Auto (DPR)</option>
       <option value="320x240">320×240</option>
       <option value="480x360" selected>480×360</option>
       <option value="640x480">640×480</option>
@@ -81,19 +90,22 @@
     </select>
     <button id="play-btn" class="active">Pause</button>
     <button id="mode-btn">PBR</button>
+    <button id="backend-btn" class="active" title="Toggle WebGL2 GPU vs Pure Blood CPU rasterizer">GPU</button>
     <button id="clear-ibl-btn" hidden>Clear IBL</button>
     <button id="reset-btn">Reset Cam</button>
   </div>
 </header>
 <main id="stage">
-  <canvas id="view" width="480" height="360"></canvas>
+  <canvas id="gl-canvas" width="960" height="720"></canvas>
+  <canvas id="cpu-canvas" width="480" height="360" hidden></canvas>
   <div id="drop-hint">
     <strong style="color:var(--text);font-size:14px">Drop a .glb (or .gltf + .bin + .ktx2 + textures) or .hdr environment here</strong>
-    <span>Drag to orbit · Scroll to zoom · Everything renders in pure Blood WASM</span>
+    <span>Drag to orbit · Scroll to zoom · Pure Blood parsing, IBL, animation &amp; skinning (0 WASM imports)</span>
   </div>
   <div id="error"></div>
   <div id="stats">Loading WASM…</div>
 </main>
+<script src="gl_backend.js"></script>
 <script src="viewer.js"></script>
 </body>
 </html>
