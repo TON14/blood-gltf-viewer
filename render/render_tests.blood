@@ -1201,13 +1201,47 @@ test "parallel scanline-band raster matches sequential bit-for-bit across opaque
     }
 }
 
-test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone" {
-    verify.property(seed: 2026, trials: 40) { mut t =>
-        let raw = t.uint_span(0, 10000).to_f32() / 1000.0
-        let a = aces_tonemap(raw)
-        let b = aces_tonemap(raw + 0.25)
-        a >= 0.0 && a <= 1.0 && b >= a && b <= 1.0
+priv fn check_par_seq_trial(scene: LoadedScene, mut t: std.Tape, mutant_yaw_bias: f32, mutant_flip_depth_lsb: bool) -> bool needs { std.tasks.Tasks } {
+    let yaw = (t.uint_span(0, 240).to_f32() - 120.0) / 100.0
+    let pitch = (t.uint_span(0, 160).to_f32() - 80.0) / 100.0
+    let band_h = t.uint_span(1, 13).to_u32()
+    let cam_s = default_camera(scene, yaw, pitch, 2.2, 0.785398)
+    let cam_p = default_camera(scene, yaw + mutant_yaw_bias, pitch, 2.2, 0.785398)
+    let cfg = RenderConfig.default()
+    let fb_s = try { Framebuffer.new(32, 24)? }
+    let fb_p = try { Framebuffer.new(32, 24)? }
+    match (fb_s, fb_p) {
+        (.Ok(s), .Ok(p)) => {
+            render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam_s, cfg, mut s)
+            render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam_p, cfg, band_h, mut p)
+            if mutant_flip_depth_lsb && p.depth.len() > 0 {
+                p.depth[0] = std.f32.from_bits(std.f32.to_bits(p.depth[0]) ^ 1u32)
+            }
+            let non_bg: u64 = 0
+            for i in 0..(32u64 * 24u64) {
+                let q = i * 4
+                if s.pixels[q] != cfg.bg_rgba[0] || s.pixels[q + 1] != cfg.bg_rgba[1] || s.pixels[q + 2] != cfg.bg_rgba[2] {
+                    non_bg = non_bg + 1
+                }
+            }
+            let ok = s.stats.drawn_tris > 0 && non_bg > 0 && s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
+            if ok {
+                for i in 0..s.pixels.len() {
+                    if s.pixels[i] != p.pixels[i] { ok = false; break }
+                }
+            }
+            if ok {
+                for i in 0..s.depth.len() {
+                    if std.f32.to_bits(s.depth[i]) != std.f32.to_bits(p.depth[i]) { ok = false; break }
+                }
+            }
+            ok
+        },
+        _ => false,
     }
+}
+
+priv fn make_par_seq_prop_scene() -> LoadedScene {
     let p_op = LoadedPrim {
         positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.6, 0.1], [-0.4, 0.4, -0.3]],
         normals: [[0.0, 0.0, 1.0], [0.2, 0.1, 0.9], [-0.1, 0.3, 0.9], [0.0, 0.0, 1.0]],
@@ -1218,43 +1252,42 @@ test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone"
     }
     let ds_mat = solid_mat(0.6, 0.7, 0.3, 1.0, .Opaque, false)
     ds_mat.double_sided = true
-    let scene = make_test_scene([p_op], [move ds_mat])
-    verify.property(seed: 777, trials: 12) { mut t =>
-        let yaw = (t.uint_span(0, 240).to_f32() - 120.0) / 100.0
-        let pitch = (t.uint_span(0, 160).to_f32() - 80.0) / 100.0
-        let band_h = t.uint_span(1, 13).to_u32()
-        let cam = default_camera(scene, yaw, pitch, 2.2, 0.785398)
-        let cfg = RenderConfig.default()
-        let fb_s = try { Framebuffer.new(32, 24)? }
-        let fb_p = try { Framebuffer.new(32, 24)? }
-        match (fb_s, fb_p) {
-            (.Ok(s), .Ok(p)) => {
-                render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut s)
-                provide { std.tasks.PoolTasks } {
-                    render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, band_h, mut p)
-                }
-                let non_bg: u64 = 0
-                for i in 0..(32u64 * 24u64) {
-                    let q = i * 4
-                    if s.pixels[q] != cfg.bg_rgba[0] || s.pixels[q + 1] != cfg.bg_rgba[1] || s.pixels[q + 2] != cfg.bg_rgba[2] {
-                        non_bg = non_bg + 1
-                    }
-                }
-                let ok = s.stats.drawn_tris > 0 && non_bg > 0 && s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
-                if ok {
-                    for i in 0..s.pixels.len() {
-                        if s.pixels[i] != p.pixels[i] { ok = false; break }
-                    }
-                }
-                if ok {
-                    for i in 0..s.depth.len() {
-                        if std.f32.to_bits(s.depth[i]) != std.f32.to_bits(p.depth[i]) { ok = false; break }
-                    }
-                }
-                ok
-            },
-            _ => false,
+    make_test_scene([p_op], [move ds_mat])
+}
+
+test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone" {
+    verify.property(seed: 2026, trials: 40) { mut t =>
+        let raw = t.uint_span(0, 10000).to_f32() / 1000.0
+        let a = aces_tonemap(raw)
+        let b = aces_tonemap(raw + 0.25)
+        a >= 0.0 && a <= 1.0 && b >= a && b <= 1.0
+    }
+    let scene = make_par_seq_prop_scene()
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 777, trials: 12) { mut t =>
+            check_par_seq_trial(scene, mut t, 0.0, false)
         }
+    }
+}
+
+test "verify.breaks: par == seq property catches deliberately broken mutants" {
+    let scene = make_par_seq_prop_scene()
+    provide { std.tasks.PoolTasks } {
+        let clean = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_clean" }) { mut t =>
+            check_par_seq_trial(scene, mut t, 0.0, false)
+        }
+        clean.assert_ok()
+
+        let yaw_mutant = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_yaw_mutant" }) { mut t =>
+            check_par_seq_trial(scene, mut t, 0.05, false)
+        }
+        let depth_lsb_mutant = verify.check(.{ seed: 777, trials: 12, name: "par_eq_seq_depth_lsb_mutant" }) { mut t =>
+            check_par_seq_trial(scene, mut t, 0.0, true)
+        }
+        verify.assert_all_break([
+            verify.breaks("par_camera_yaw_shift", yaw_mutant, .{}),
+            verify.breaks("par_depth_1ulp_flip", depth_lsb_mutant, .{}),
+        ])
     }
 }
 
