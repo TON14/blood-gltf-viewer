@@ -15,7 +15,6 @@ import sys
 import tempfile
 
 import numpy as np
-from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -288,12 +287,21 @@ def generate_refs_v3(models_dir: str, ref_dir: str, blender: str) -> dict:
         out_json = os.path.join(ref_dir, f"{s['id']}.json")
         print(f"Rendering Blender v3 ref: {s['id']} ({s['render_engine']}) ...")
         info = run_blender_v3(blender, spec, out_png, out_json)
-        arr = np.asarray(Image.open(out_png).convert("RGBA"))
+        arr = oracle.read_rgba(out_png)
         fg_mask = arr[:, :, 3] > 127
         fg = int(fg_mask.sum())
+        if info["meshes"] == 0 or info["verts"] == 0:
+            raise RuntimeError(f"v3 ref {s['id']} produced empty geometry (meshes={info['meshes']}, verts={info['verts']})")
+        if info.get("missing_images") or info.get("empty_images"):
+            raise RuntimeError(
+                f"v3 ref {s['id']} had unreadable images: "
+                f"missing={info.get('missing_images')} empty={info.get('empty_images')}"
+            )
+        if fg == 0:
+            raise RuntimeError(f"v3 ref {s['id']} rendered zero foreground pixels")
         bb = oracle.bbox_2d(fg_mask)
-        fg_rgb_mean = arr[fg_mask, :3].mean(axis=0).round(1).tolist() if fg > 0 else [0.0, 0.0, 0.0]
-        fg_rgb_std = arr[fg_mask, :3].std(axis=0).round(1).tolist() if fg > 0 else [0.0, 0.0, 0.0]
+        fg_rgb_mean = arr[fg_mask, :3].mean(axis=0).round(1).tolist()
+        fg_rgb_std = arr[fg_mask, :3].std(axis=0).round(1).tolist()
         used_kind = "path" if info["used_path"] == s["path"] else "ref_path"
         print(
             f"  ok used={used_kind} meshes={info['meshes']} verts={info['verts']} polys={info['polys']} "
@@ -305,8 +313,6 @@ def generate_refs_v3(models_dir: str, ref_dir: str, blender: str) -> dict:
         )
         if info["native_import"] is False:
             print(f"  NOTE fallback: {info['import_fallback_reason']} -> {info['used_path']}")
-        if info["missing_images"] or info["empty_images"]:
-            print(f"  WARN images: missing={info['missing_images']} empty={info['empty_images']}")
         cases.append({
             "id": s["id"],
             "path": s["path"],

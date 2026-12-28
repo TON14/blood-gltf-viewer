@@ -34,13 +34,31 @@ DEFAULT_THRESHOLD = {
 CASE_THRESHOLDS = {
     # Static morph target weights are not yet implemented in the viewer; baseline is
     # iou=0.9052, bbox_err=6px, luma_r=+0.1184 against Blender's morphed pose.
+    # min_luma_corr=0.05 ensures flat constant-color collapse (luma_r=0.0) fails.
     "morph_primitives_draco": {
         "min_iou": 0.89,
         "max_bbox_err_px": 8,
-        "min_luma_corr": 0.0,
+        "min_luma_corr": 0.05,
         "min_fg_px": 500,
     },
 }
+
+
+def evaluate_v3_case(m: dict, stats: dict, th: dict) -> list[str]:
+    reasons = []
+    if m["ref_px"] <= th["min_fg_px"]:
+        reasons.append(f"ref_px={m['ref_px']}<={th['min_fg_px']}")
+    if m["iou"] < th["min_iou"]:
+        reasons.append(f"iou={m['iou']:.4f}<{th['min_iou']}")
+    if m["bbox_err_px"] > th["max_bbox_err_px"]:
+        reasons.append(f"bbox_err={m['bbox_err_px']}>{th['max_bbox_err_px']}")
+    if m["got_px"] <= th["min_fg_px"]:
+        reasons.append(f"got_px={m['got_px']}<={th['min_fg_px']}")
+    if m["fg_luma_corr"] < th["min_luma_corr"]:
+        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<{th['min_luma_corr']}")
+    if int(stats.get("tex", 0)) <= 0 or int(stats.get("tex_skipped", -1)) != 0:
+        reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
+    return reasons
 
 
 def run_case_v3(cli_bin: str, c: dict, out_png: str) -> dict:
@@ -65,7 +83,17 @@ def run_case_v3(cli_bin: str, c: dict, out_png: str) -> dict:
     if c.get("env_hdr"):
         cmd.extend(["--hdr", c["env_hdr"], "--env-strength", str(float(c.get("env_strength", 1.0)))])
 
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    except subprocess.TimeoutExpired:
+        return {
+            "id": c["id"],
+            "engine": c.get("render_engine", ""),
+            "used_source": c.get("used_source", ""),
+            "ok": False,
+            "neg_ok": True,
+            "error": "cli timed out after 240s",
+        }
     if r.returncode != 0 or not os.path.exists(out_png):
         return {
             "id": c["id"],
@@ -76,11 +104,10 @@ def run_case_v3(cli_bin: str, c: dict, out_png: str) -> dict:
             "error": (r.stdout + "\n" + r.stderr).strip(),
         }
 
-    ref = np.asarray(Image.open(c["ref_png"]).convert("RGBA"))
-    got = np.asarray(Image.open(out_png).convert("RGBA"))
+    ref = oracle.read_rgba(c["ref_png"])
+    got = oracle.read_rgba(out_png)
     m = oracle.compare_pair(ref, got)
     rc, gc, bc, mc = compare_v2.rgb_corr(ref, got)
-    blank_m = oracle.compare_pair(ref, np.zeros_like(got))
     vflip_m = oracle.compare_pair(ref, got[::-1, :, :])
     stats = oracle.parse_cli_stats(r.stdout.strip())
     ref_m = ref[:, :, 3] > 127
@@ -89,21 +116,18 @@ def run_case_v3(cli_bin: str, c: dict, out_png: str) -> dict:
     got_mean = got[got_m, :3].mean(axis=0).round(1).tolist() if got_m.any() else [0, 0, 0]
 
     th = CASE_THRESHOLDS.get(c["id"], DEFAULT_THRESHOLD)
-    tex_ok = int(stats.get("tex", 0)) > 0 and int(stats.get("tex_skipped", -1)) == 0
-    neg_ok = blank_m["iou"] < 0.05
-    reasons = []
-    if m["iou"] < th["min_iou"]:
-        reasons.append(f"iou={m['iou']:.4f}<{th['min_iou']}")
-    if m["bbox_err_px"] > th["max_bbox_err_px"]:
-        reasons.append(f"bbox_err={m['bbox_err_px']}>{th['max_bbox_err_px']}")
-    if m["got_px"] <= th["min_fg_px"]:
-        reasons.append(f"got_px={m['got_px']}<={th['min_fg_px']}")
-    if m["fg_luma_corr"] < th["min_luma_corr"]:
-        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<{th['min_luma_corr']}")
-    if not tex_ok:
-        reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
+    reasons = evaluate_v3_case(m, stats, th)
+    neg_accepted = []
+    neg_metrics = {}
+    for neg_name, neg_img in oracle.make_negative_controls(got).items():
+        nm = oracle.compare_pair(ref, neg_img)
+        neg_r = evaluate_v3_case(nm, stats, th)
+        neg_metrics[neg_name] = {"iou": nm["iou"], "luma_r": nm["fg_luma_corr"], "rejected": len(neg_r) > 0}
+        if not neg_r:
+            neg_accepted.append(neg_name)
+    neg_ok = len(neg_accepted) == 0
     if not neg_ok:
-        reasons.append(f"neg_blank_iou={blank_m['iou']:.3f}>=0.05")
+        reasons.append(f"neg_accepted={neg_accepted}")
 
     return {
         "id": c["id"],
@@ -111,13 +135,15 @@ def run_case_v3(cli_bin: str, c: dict, out_png: str) -> dict:
         "used_source": c.get("used_source", ""),
         "native_import": c.get("native_import"),
         "ok": len(reasons) == 0,
-        "neg_ok": bool(neg_ok),
+        "neg_ok": neg_ok,
+        "neg_accepted": neg_accepted,
+        "neg_controls": neg_metrics,
         "fail_reasons": reasons,
         "metrics": m,
         "rgb_corr": {"r": round(rc, 4), "g": round(gc, 4), "b": round(bc, 4), "mean": round(mc, 4)},
         "ref_rgb_mean": ref_mean,
         "got_rgb_mean": got_mean,
-        "neg_blank_iou": blank_m["iou"],
+        "neg_blank_iou": neg_metrics["blank"]["iou"],
         "neg_vflip_iou": vflip_m["iou"],
         "stats": stats,
         "stdout": r.stdout.strip(),

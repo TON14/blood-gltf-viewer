@@ -29,26 +29,31 @@ def build_case_specs(models_dir: str) -> list[dict]:
             "id": "box_textured",
             "path": os.path.join(m, "BoxTextured", "glTF-Binary", "BoxTextured.glb"),
             "time": 0.0, "anim": -1, "yaw": 0.7, "pitch": 0.45, "dist_scale": 2.4,
+            "require_tex": True,
         },
         {
             "id": "duck",
             "path": os.path.join(m, "Duck", "glTF-Binary", "Duck.glb"),
             "time": 0.0, "anim": -1, "yaw": 0.6, "pitch": 0.25, "dist_scale": 2.3,
+            "require_tex": True,
         },
         {
             "id": "damaged_helmet",
             "path": os.path.join(m, "DamagedHelmet", "glTF-Binary", "DamagedHelmet.glb"),
             "time": 0.0, "anim": -1, "yaw": 0.45, "pitch": 0.15, "dist_scale": 2.2,
+            "require_tex": True,
         },
         {
             "id": "cesium_man_t0",
             "path": os.path.join(m, "CesiumMan", "glTF-Binary", "CesiumMan.glb"),
             "time": 0.0, "anim": 0, "yaw": 0.55, "pitch": 0.2, "dist_scale": 2.2,
+            "require_tex": True,
         },
         {
             "id": "cesium_man_t1",
             "path": os.path.join(m, "CesiumMan", "glTF-Binary", "CesiumMan.glb"),
             "time": 0.5, "anim": 0, "yaw": 0.55, "pitch": 0.2, "dist_scale": 2.2,
+            "require_tex": True,
         },
         # Blender 5.1.2 lacks KHR_meshopt_compression, so render the identical uncompressed glTF as reference
         # while feeding glTF-Meshopt to blood-gltf-viewer.
@@ -57,6 +62,7 @@ def build_case_specs(models_dir: str) -> list[dict]:
             "path": os.path.join(m, "BrainStem", "glTF-Meshopt", "BrainStem.gltf"),
             "ref_path": os.path.join(m, "BrainStem", "glTF", "BrainStem.gltf"),
             "time": 0.0, "anim": 0, "yaw": 0.55, "pitch": 0.2, "dist_scale": 2.2,
+            "require_tex": False,
         },
     ]
 
@@ -161,6 +167,15 @@ scene.view_settings.view_transform = 'Standard'
 scene.render.filepath = out_png
 bpy.ops.render.render(write_still=True)
 
+missing_images = [
+    img.name for img in bpy.data.images
+    if not img.packed_file and img.source == 'FILE' and img.size[0] == 0
+]
+empty_images = [
+    img.name for img in bpy.data.images
+    if img.name not in ("Render Result", "Viewer Node") and (img.size[0] == 0 or img.size[1] == 0)
+]
+
 glo_out = [blo[0], blo[2], -bhi[1]]
 ghi_out = [bhi[0], bhi[2], -blo[1]]
 with open(out_json, "w") as f:
@@ -171,6 +186,8 @@ with open(out_json, "w") as f:
         "polys": polys,
         "gltf_lo": glo_out,
         "gltf_hi": ghi_out,
+        "missing_images": missing_images,
+        "empty_images": empty_images,
         "camera": {
             "eye": eye_g,
             "target": tgt_g,
@@ -232,6 +249,25 @@ def bbox_2d(mask):
     return [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
 
 
+def read_rgba(path: str) -> np.ndarray:
+    with Image.open(path) as im:
+        return np.asarray(im.convert("RGBA"))
+
+
+def make_negative_controls(got_rgba: np.ndarray) -> dict[str, np.ndarray]:
+    blank = np.zeros_like(got_rgba)
+    flat = got_rgba.copy()
+    mask = flat[:, :, 3] > 127
+    if mask.any():
+        mean_rgb = np.round(flat[mask, :3].mean(axis=0)).astype(np.uint8)
+        flat[mask, :3] = mean_rgb
+    else:
+        flat[:, :, :3] = 128
+        flat[:, :, 3] = 255
+    shifted = np.roll(got_rgba, shift=(got_rgba.shape[0] // 2, got_rgba.shape[1] // 2), axis=(0, 1))
+    return {"blank": blank, "flat_mean": flat, "shifted": shifted}
+
+
 def compare_pair(ref_rgba, got_rgba):
     ref_m = ref_rgba[:, :, 3] > 127
     got_m = got_rgba[:, :, 3] > 127
@@ -249,10 +285,14 @@ def compare_pair(ref_rgba, got_rgba):
         color_mae = float(np.abs(rr - gg).mean())
         rl = rr @ np.array([0.2126, 0.7152, 0.0722])
         gl = gg @ np.array([0.2126, 0.7152, 0.0722])
-        if rl.std() > 1e-3 and gl.std() > 1e-3:
+        rl_flat = rl.std() <= 1e-3
+        gl_flat = gl.std() <= 1e-3
+        if not rl_flat and not gl_flat:
             corr = float(np.corrcoef(rl, gl)[0, 1])
-        else:
+        elif rl_flat and gl_flat:
             corr = 1.0 if abs(rl.mean() - gl.mean()) < 40.0 else 0.0
+        else:
+            corr = 0.0
     return {
         "iou": round(iou, 4),
         "ref_px": int(ref_m.sum()),
@@ -265,6 +305,26 @@ def compare_pair(ref_rgba, got_rgba):
     }
 
 
+def evaluate_v1_case(m: dict, stats: dict, *, require_tex: bool) -> list[str]:
+    reasons = []
+    if m["ref_px"] <= 500:
+        reasons.append(f"ref_px={m['ref_px']}<=500")
+    if m["iou"] < 0.88:
+        reasons.append(f"iou={m['iou']:.4f}<0.88")
+    if m["bbox_err_px"] > 8:
+        reasons.append(f"bbox_err={m['bbox_err_px']}>8")
+    if m["got_px"] <= 500:
+        reasons.append(f"got_px={m['got_px']}<=500")
+    if m["fg_luma_corr"] < 0.15:
+        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<0.15")
+    tex_skipped = int(stats.get("tex_skipped", -1))
+    if tex_skipped != 0:
+        reasons.append(f"tex_skipped={tex_skipped}")
+    if require_tex and int(stats.get("tex", 0)) <= 0:
+        reasons.append(f"tex={stats.get('tex', 0)}<=0")
+    return reasons
+
+
 def load_refs_from_dir(specs: list[dict], ref_dir: str) -> dict:
     cases = []
     for s in specs:
@@ -274,13 +334,14 @@ def load_refs_from_dir(specs: list[dict], ref_dir: str) -> dict:
             raise FileNotFoundError(f"Missing v1 ref for {s['id']} in {ref_dir}")
         with open(ref_json, "r") as f:
             info = json.load(f)
-        arr = np.asarray(Image.open(ref_png).convert("RGBA"))
+        arr = read_rgba(ref_png)
         fg = int((arr[:, :, 3] > 127).sum())
         cases.append({
             "id": s["id"],
             "path": s["path"],
             "time": s["time"],
             "anim": s["anim"],
+            "require_tex": s.get("require_tex", True),
             "w": W,
             "h": H,
             "camera": info["camera"],
@@ -292,8 +353,8 @@ def load_refs_from_dir(specs: list[dict], ref_dir: str) -> dict:
             "gltf_hi": info["gltf_hi"],
             "ref_fg_px": fg,
         })
-    c0 = np.asarray(Image.open(os.path.join(ref_dir, "cesium_man_t0.png")).convert("RGBA"))
-    c1 = np.asarray(Image.open(os.path.join(ref_dir, "cesium_man_t1.png")).convert("RGBA"))
+    c0 = read_rgba(os.path.join(ref_dir, "cesium_man_t0.png"))
+    c1 = read_rgba(os.path.join(ref_dir, "cesium_man_t1.png"))
     return {"cases": cases, "blender_cesium_t0_t1": compare_pair(c0, c1)}
 
 
@@ -317,8 +378,17 @@ def generate_refs(models_dir: str, ref_dir: str, blender: str) -> dict:
         print(f"Rendering Blender v1 ref: {s['id']} ...")
         info = run_blender(blender, spec, out_png, out_json)
         saved_cams[s["id"]] = info["camera"]
-        arr = np.asarray(Image.open(out_png).convert("RGBA"))
+        arr = read_rgba(out_png)
         fg = int((arr[:, :, 3] > 127).sum())
+        if info["meshes"] == 0 or info["verts"] == 0:
+            raise RuntimeError(f"v1 ref {s['id']} produced empty geometry (meshes={info['meshes']}, verts={info['verts']})")
+        if info.get("missing_images") or info.get("empty_images"):
+            raise RuntimeError(
+                f"v1 ref {s['id']} had unreadable images: "
+                f"missing={info.get('missing_images')} empty={info.get('empty_images')}"
+            )
+        if fg == 0:
+            raise RuntimeError(f"v1 ref {s['id']} rendered zero foreground pixels")
         print(
             f"  ok meshes={info['meshes']} verts={info['verts']} polys={info['polys']} "
             f"fg_px={fg} bbox={bbox_2d(arr[:, :, 3] > 127)}"
@@ -339,8 +409,8 @@ def generate_refs(models_dir: str, ref_dir: str, blender: str) -> dict:
             "gltf_hi": info["gltf_hi"],
             "ref_fg_px": fg,
         })
-    c0 = np.asarray(Image.open(os.path.join(ref_dir, "cesium_man_t0.png")).convert("RGBA"))
-    c1 = np.asarray(Image.open(os.path.join(ref_dir, "cesium_man_t1.png")).convert("RGBA"))
+    c0 = read_rgba(os.path.join(ref_dir, "cesium_man_t0.png"))
+    c1 = read_rgba(os.path.join(ref_dir, "cesium_man_t1.png"))
     anim_cmp = compare_pair(c0, c1)
     print(f"Blender CesiumMan t0 vs t1: iou={anim_cmp['iou']}")
     doc = {"cases": cases, "blender_cesium_t0_t1": anim_cmp}
@@ -414,43 +484,60 @@ def cmd_compare(
             str(cam["target"][0]), str(cam["target"][1]), str(cam["target"][2]),
             str(cam["yfov"]), str(cam["znear"]), str(cam["zfar"]),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            print(f"  FAIL {c['id']}: cli timed out after 120s")
+            fails += 1
+            results.append({"id": c["id"], "ok": False, "error": "cli timed out after 120s"})
+            continue
         if r.returncode != 0 or not os.path.exists(out_png):
             print(f"  FAIL {c['id']}: cli rc={r.returncode} {(r.stdout + r.stderr).strip()}")
             fails += 1
             results.append({"id": c["id"], "ok": False, "error": (r.stdout + r.stderr).strip()})
             continue
-        ref = np.asarray(Image.open(c["ref_png"]).convert("RGBA"))
-        got = np.asarray(Image.open(out_png).convert("RGBA"))
+        ref = read_rgba(c["ref_png"])
+        got = read_rgba(out_png)
         m = compare_pair(ref, got)
         stats = parse_cli_stats(r.stdout.strip())
-        tex_skipped = int(stats.get("tex_skipped", -1))
-        ok = (
-            m["iou"] >= 0.88
-            and m["bbox_err_px"] <= 8
-            and m["got_px"] > 500
-            and tex_skipped == 0
-        )
-        blank_m = compare_pair(ref, np.zeros_like(got))
-        vflip_m = compare_pair(ref, got[::-1, :, :])
-        neg_ok = blank_m["iou"] < 0.05
+        require_tex = c.get("require_tex", True)
+        reasons = evaluate_v1_case(m, stats, require_tex=require_tex)
+        neg_controls = make_negative_controls(got)
+        neg_accepted = []
+        neg_metrics = {}
+        for neg_name, neg_img in neg_controls.items():
+            nm = compare_pair(ref, neg_img)
+            neg_r = evaluate_v1_case(nm, stats, require_tex=require_tex)
+            neg_metrics[neg_name] = {"iou": nm["iou"], "luma_r": nm["fg_luma_corr"], "rejected": len(neg_r) > 0}
+            if not neg_r:
+                neg_accepted.append(neg_name)
+        neg_ok = len(neg_accepted) == 0
         if not neg_ok:
             false_accepts += 1
-        if not ok or not neg_ok:
+            reasons.append(f"neg_accepted={neg_accepted}")
+        ok = len(reasons) == 0
+        if not ok:
             fails += 1
+        vflip_m = compare_pair(ref, got[::-1, :, :])
+        reason_s = f" [{', '.join(reasons)}]" if reasons else ""
         print(
-            f"  {'PASS' if (ok and neg_ok) else 'FAIL'} {c['id']:20s} iou={m['iou']:.4f} "
+            f"  {'PASS' if ok else 'FAIL'} {c['id']:20s} iou={m['iou']:.4f} "
             f"bbox_err={m['bbox_err_px']:2d}px px={m['got_px']}/{m['ref_px']} "
             f"mae={m['fg_color_mae']:5.1f} luma_r={m['fg_luma_corr']:+.3f} "
             f"tex={stats.get('tex', '?')}/{stats.get('tex_skipped', '?')} "
-            f"(neg blank={blank_m['iou']:.3f} vflip={vflip_m['iou']:.3f})"
+            f"(neg blank={neg_metrics['blank']['iou']:.3f} flat_r={neg_metrics['flat_mean']['luma_r']:.3f} "
+            f"shift={neg_metrics['shifted']['iou']:.3f} vflip={vflip_m['iou']:.3f}){reason_s}"
         )
         results.append({
             "id": c["id"],
-            "ok": bool(ok and neg_ok),
+            "ok": ok,
+            "neg_ok": neg_ok,
+            "neg_accepted": neg_accepted,
+            "neg_controls": neg_metrics,
+            "fail_reasons": reasons,
             "metrics": m,
             "stats": stats,
-            "neg_blank_iou": blank_m["iou"],
+            "neg_blank_iou": neg_metrics["blank"]["iou"],
             "neg_vflip_iou": vflip_m["iou"],
             "stdout": r.stdout.strip(),
         })
@@ -460,8 +547,8 @@ def cmd_compare(
     anim_ok = False
     anim_iou = 1.0
     if os.path.exists(p0) and os.path.exists(p1):
-        a0 = np.asarray(Image.open(p0).convert("RGBA"))
-        a1 = np.asarray(Image.open(p1).convert("RGBA"))
+        a0 = read_rgba(p0)
+        a1 = read_rgba(p1)
         am = compare_pair(a0, a1)
         anim_iou = am["iou"]
         anim_ok = anim_iou < 0.96 and am["got_px"] > 500

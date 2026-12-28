@@ -18,7 +18,6 @@ import sys
 import tempfile
 
 import numpy as np
-from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -171,9 +170,42 @@ used_path = primary_path
 ktx2_native_import = None
 import_fallback_reason = ""
 
+def scene_stats():
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    pts = []
+    verts = 0
+    polys = 0
+    meshes = 0
+    for o in bpy.context.scene.objects:
+        if o.type == 'MESH':
+            eo = o.evaluated_get(depsgraph)
+            me = eo.to_mesh()
+            meshes += 1
+            verts += len(me.vertices)
+            polys += len(me.polygons)
+            mw = eo.matrix_world
+            for v in me.vertices:
+                pts.append(mw @ v.co)
+            eo.to_mesh_clear()
+    missing = [
+        img.name for img in bpy.data.images
+        if not img.packed_file and img.source == 'FILE' and img.size[0] == 0
+    ]
+    empty_images = [
+        img.name for img in bpy.data.images
+        if img.name not in ("Render Result", "Viewer Node") and (img.size[0] == 0 or img.size[1] == 0)
+    ]
+    return pts, meshes, verts, polys, missing, empty_images
+
+
 if fallback_path and fallback_path != primary_path:
     try:
         bpy.ops.import_scene.gltf(filepath=primary_path)
+        pts, meshes, verts, polys, missing_images, empty_images = scene_stats()
+        if meshes == 0 or verts == 0:
+            raise RuntimeError(f"Native import produced empty geometry (meshes={meshes}, verts={verts})")
+        if missing_images or empty_images:
+            raise RuntimeError(f"Native import had unreadable images: {sorted(set(missing_images + empty_images))}")
         ktx2_native_import = True
     except Exception as e:
         ktx2_native_import = False
@@ -182,26 +214,12 @@ if fallback_path and fallback_path != primary_path:
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.ops.import_scene.gltf(filepath=fallback_path)
         used_path = fallback_path
+        pts, meshes, verts, polys, missing_images, empty_images = scene_stats()
 else:
     bpy.ops.import_scene.gltf(filepath=primary_path)
+    pts, meshes, verts, polys, missing_images, empty_images = scene_stats()
 
 scene = bpy.context.scene
-depsgraph = bpy.context.evaluated_depsgraph_get()
-pts = []
-verts = 0
-polys = 0
-meshes = 0
-for o in bpy.context.scene.objects:
-    if o.type == 'MESH':
-        eo = o.evaluated_get(depsgraph)
-        me = eo.to_mesh()
-        meshes += 1
-        verts += len(me.vertices)
-        polys += len(me.polygons)
-        mw = eo.matrix_world
-        for v in me.vertices:
-            pts.append(mw @ v.co)
-        eo.to_mesh_clear()
 
 mat_features = {"anisotropy": [], "transmission": [], "clearcoat": [], "alpha_linked": [], "emission": []}
 for m in bpy.data.materials:
@@ -313,9 +331,14 @@ else:
 scene.render.filepath = out_png
 bpy.ops.render.render(write_still=True)
 
+# Re-check images after render so a corrupt CYCLES env_hdr (0x0) fails loudly.
 missing_images = [
     img.name for img in bpy.data.images
     if not img.packed_file and img.source == 'FILE' and img.size[0] == 0
+]
+empty_images = [
+    img.name for img in bpy.data.images
+    if img.name not in ("Render Result", "Viewer Node") and (img.size[0] == 0 or img.size[1] == 0)
 ]
 
 glo_out = [blo[0], blo[2], -bhi[1]]
@@ -334,6 +357,7 @@ with open(out_json, "w") as f:
         "gltf_hi": ghi_out,
         "mat_features": mat_features,
         "missing_images": missing_images,
+        "empty_images": empty_images,
         "camera": {
             "eye": eye_g,
             "target": tgt_g,
@@ -382,20 +406,27 @@ def generate_refs_v2(models_dir: str, hdr_dir: str, ref_dir: str, work_dir: str,
         out_json = os.path.join(ref_dir, f"{s['id']}.json")
         print(f"Rendering Blender v2 ref: {s['id']} ({s['render_engine']}) ...")
         info = run_blender_v2(blender, spec, out_png, out_json)
-        arr = np.asarray(Image.open(out_png).convert("RGBA"))
+        arr = oracle.read_rgba(out_png)
         fg_mask = arr[:, :, 3] > 127
         fg = int(fg_mask.sum())
+        if info["meshes"] == 0 or info["verts"] == 0:
+            raise RuntimeError(f"v2 ref {s['id']} produced empty geometry (meshes={info['meshes']}, verts={info['verts']})")
+        if info.get("missing_images") or info.get("empty_images"):
+            raise RuntimeError(
+                f"v2 ref {s['id']} had unreadable images: "
+                f"missing={info.get('missing_images')} empty={info.get('empty_images')}"
+            )
+        if fg == 0:
+            raise RuntimeError(f"v2 ref {s['id']} rendered zero foreground pixels")
         bb = oracle.bbox_2d(fg_mask)
-        fg_rgb_mean = arr[fg_mask, :3].mean(axis=0).round(1).tolist() if fg > 0 else [0.0, 0.0, 0.0]
-        fg_rgb_std = arr[fg_mask, :3].std(axis=0).round(1).tolist() if fg > 0 else [0.0, 0.0, 0.0]
+        fg_rgb_mean = arr[fg_mask, :3].mean(axis=0).round(1).tolist()
+        fg_rgb_std = arr[fg_mask, :3].std(axis=0).round(1).tolist()
         print(
             f"  ok meshes={info['meshes']} verts={info['verts']} polys={info['polys']} "
             f"fg_px={fg} bbox={bb} rgb_mean={fg_rgb_mean} rgb_std={fg_rgb_std}"
         )
         if info["ktx2_native_import"] is False:
             print(f"  NOTE ktx2 fallback: {info['import_fallback_reason']} -> {info['used_path']}")
-        if info["missing_images"]:
-            print(f"  WARN missing images: {info['missing_images']}")
         entry = {
             "id": s["id"],
             "path": s["path"],
@@ -417,6 +448,7 @@ def generate_refs_v2(models_dir: str, hdr_dir: str, ref_dir: str, work_dir: str,
             "fg_rgb_std": fg_rgb_std,
             "mat_features": info["mat_features"],
             "missing_images": info["missing_images"],
+            "empty_images": info.get("empty_images", []),
             "blender_version": info["blender_version"],
             "ocio_fallback": info["ocio_fallback"],
         }

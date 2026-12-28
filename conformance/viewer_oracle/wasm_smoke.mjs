@@ -45,12 +45,20 @@ const DRACO_MODELS = [
 ];
 
 const CORE_MODELS = [
-  { id: "BoxTextured_glb", rel: "BoxTextured/glTF-Binary/BoxTextured.glb", optional: true },
-  { id: "DamagedHelmet_glb", rel: "DamagedHelmet/glTF-Binary/DamagedHelmet.glb", optional: true },
-  { id: "CesiumMan_glb", rel: "CesiumMan/glTF-Binary/CesiumMan.glb", optional: true, checkMotion: true },
+  { id: "BoxTextured_glb", rel: "BoxTextured/glTF-Binary/BoxTextured.glb" },
+  { id: "DamagedHelmet_glb", rel: "DamagedHelmet/glTF-Binary/DamagedHelmet.glb" },
+  { id: "CesiumMan_glb", rel: "CesiumMan/glTF-Binary/CesiumMan.glb", checkMotion: true },
 ];
 
 const QUICK_IDS = new Set(["Box", "Avocado", "SunglassesKhronos", "BoxTextured_glb"]);
+
+// BSVN v1 header offsets (verified against render/pack.blood and web/gl_backend.js parseBsvn):
+// 0..4 magic, 4..8 version, 8 has_bounds, 9..21 bounds_lo, 21..33 bounds_hi,
+// 33..41 tri_count (u64 LE), 41..49 tex_decoded (u64 LE), 49..57 tex_skipped (u64 LE), 57..61 anim_duration (f32 LE)
+const BSVN_HEADER_MIN_BYTES = 61;
+const BSVN_OFF_TRI_COUNT = 33;
+const BSVN_OFF_TEX_DECODED = 41;
+const BSVN_OFF_TEX_SKIPPED = 49;
 
 function parseArgs(argv) {
   const args = {
@@ -60,13 +68,19 @@ function parseArgs(argv) {
     quick: false,
     report: "",
   };
+  const takeVal = (flag, idx) => {
+    if (idx >= argv.length || !argv[idx] || argv[idx].startsWith("--")) {
+      throw new Error(`${flag} requires a value`);
+    }
+    return argv[idx];
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--wasm") args.wasm = argv[++i];
-    else if (a === "--gl-backend") args.glBackend = argv[++i];
-    else if (a === "--models-dir") args.modelsDir = argv[++i];
+    if (a === "--wasm") args.wasm = takeVal(a, ++i);
+    else if (a === "--gl-backend") args.glBackend = takeVal(a, ++i);
+    else if (a === "--models-dir") args.modelsDir = takeVal(a, ++i);
     else if (a === "--quick") args.quick = true;
-    else if (a === "--report") args.report = argv[++i];
+    else if (a === "--report") args.report = takeVal(a, ++i);
     else throw new Error(`unknown argument: ${a}`);
   }
   if (!args.wasm) throw new Error("--wasm <path> is required");
@@ -218,10 +232,6 @@ function main() {
   for (const spec of allSpecs) {
     const fullPath = path.join(args.modelsDir, spec.rel);
     if (!fs.existsSync(fullPath)) {
-      if (spec.optional) {
-        results.push({ id: spec.id, group: spec.group, status: "skipped", reason: "not present" });
-        continue;
-      }
       fails++;
       if (spec.group === "draco") dracoTotal++;
       console.log(`  FAIL ${spec.id.padEnd(20)} missing file: ${fullPath}`);
@@ -343,11 +353,52 @@ function main() {
         if (!Number.isFinite(camVals[i])) throw new Error(`non-finite camera value at [${i}]`);
       }
 
-      // Parse BSVN via live web/gl_backend.js
+      // Parse BSVN header counts and full scene via live web/gl_backend.js
       const packedCopy = new Uint8Array(wasm.memory.buffer, outPtr, rc).slice();
+      if (packedCopy.byteLength < BSVN_HEADER_MIN_BYTES) {
+        throw new Error(`BSVN buffer too short for header (${packedCopy.byteLength} < ${BSVN_HEADER_MIN_BYTES})`);
+      }
+      const hdv = new DataView(packedCopy.buffer, packedCopy.byteOffset, packedCopy.byteLength);
+      const hdrTriCount = hdv.getBigUint64(BSVN_OFF_TRI_COUNT, true);
+      const hdrTexDecoded = hdv.getBigUint64(BSVN_OFF_TEX_DECODED, true);
+      const hdrTexSkipped = hdv.getBigUint64(BSVN_OFF_TEX_SKIPPED, true);
+      const triCount = Math.round(camVals[8]);
+      const texCount = Math.round(camVals[9]);
+      if (hdrTriCount <= 0n || triCount <= 0) {
+        throw new Error(`empty geometry: hdrTriCount=${hdrTriCount} camTriCount=${triCount}`);
+      }
+      if (Number(hdrTriCount) !== triCount) {
+        throw new Error(`BSVN tri_count mismatch: header=${hdrTriCount} vs camera=${triCount}`);
+      }
+      if (Number(hdrTexDecoded) !== texCount) {
+        throw new Error(`BSVN tex_decoded mismatch: header=${hdrTexDecoded} vs camera=${texCount}`);
+      }
+      if (hdrTexSkipped !== 0n) {
+        throw new Error(`BSVN reported skipped textures: tex_skipped=${hdrTexSkipped}`);
+      }
+
       const parsed = parseBsvn(packedCopy);
       if (!parsed.nodes.length || !parsed.meshes.length) {
         throw new Error(`empty BSVN scene (nodes=${parsed.nodes.length}, meshes=${parsed.meshes.length})`);
+      }
+      let totalPrims = 0;
+      let totalVerts = 0;
+      let totalIndices = 0;
+      for (const prims of parsed.meshes) {
+        for (const prim of prims) {
+          totalPrims++;
+          totalVerts += prim.npos;
+          totalIndices += prim.indices.length;
+          if (prim.positions.length !== prim.npos * 3) {
+            throw new Error(`BSVN prim position length mismatch (${prim.positions.length} != ${prim.npos * 3})`);
+          }
+          if (prim.indices.length % 3 !== 0) {
+            throw new Error(`BSVN prim indices not triangle-aligned (${prim.indices.length})`);
+          }
+        }
+      }
+      if (totalPrims === 0 || totalVerts === 0 || totalIndices === 0) {
+        throw new Error(`empty BSVN mesh payload (prims=${totalPrims}, verts=${totalVerts}, indices=${totalIndices})`);
       }
 
       const nodeCount = parsed.nodes.length;
@@ -359,6 +410,9 @@ function main() {
       visPtr = alloc(visCap);
       jmPtr = alloc(jmCap);
 
+      if (spec.checkMotion && parsed.animCount <= 0) {
+        throw new Error(`checkMotion expected animation clips, got animCount=${parsed.animCount}`);
+      }
       const animIdx = parsed.animCount > 0 ? 0 : -1;
       const evalTime = (t) => {
         new Uint8Array(wasm.memory.buffer, errPtr, ERR_CAP).fill(0);
@@ -390,7 +444,7 @@ function main() {
 
       const p0 = evalTime(0.0);
       let motionDelta = null;
-      if (spec.checkMotion && parsed.animCount > 0) {
+      if (spec.checkMotion) {
         const p1 = evalTime(0.5);
         let maxDiff = 0;
         for (let i = 0; i < p0.jm.length; i++) {
@@ -406,12 +460,10 @@ function main() {
       }
 
       if (spec.group === "draco") dracoPassed++;
-      const triCount = Math.round(camVals[8]);
-      const texCount = Math.round(camVals[9]);
       const memMB = (wasm.memory.buffer.byteLength / 1048576).toFixed(1);
       const extra = motionDelta !== null ? ` motion=${motionDelta}` : "";
       console.log(
-        `  PASS ${spec.id.padEnd(20)} tris=${String(triCount).padStart(7)} tex=${String(texCount).padStart(2)} ` +
+        `  PASS ${spec.id.padEnd(20)} tris=${String(triCount).padStart(7)} tex=${String(texCount).padStart(2)}/0 ` +
         `nodes=${String(nodeCount).padStart(3)} joints=${String(totalJoints).padStart(3)} ` +
         `bsvn=${(rc / 1048576).toFixed(2)}MB pack=${packMs.toFixed(1)}ms` +
         `${retried ? "(retry)" : ""} mem=${memMB}MB${extra}`
@@ -422,6 +474,10 @@ function main() {
         status: "pass",
         tris: triCount,
         tex: texCount,
+        tex_skipped: Number(hdrTexSkipped),
+        prims: totalPrims,
+        verts: totalVerts,
+        indices: totalIndices,
         nodes: nodeCount,
         joints: totalJoints,
         anims: parsed.animCount,

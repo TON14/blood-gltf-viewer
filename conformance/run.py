@@ -28,7 +28,10 @@ def run(cmd: list[str], cwd: str | None = None, capture: bool = False) -> subpro
 
 
 def get_version_line(cmd: list[str]) -> str:
-    r = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    try:
+        r = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable"
     if r.returncode != 0:
         return "unavailable"
     text = (r.stdout or r.stderr).strip()
@@ -36,10 +39,13 @@ def get_version_line(cmd: list[str]) -> str:
 
 
 def get_git_commit(repo_root: str) -> str:
-    r = subprocess.run(
-        ["git", "-C", repo_root, "rev-parse", "HEAD"],
-        text=True, capture_output=True, check=False,
-    )
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+            text=True, capture_output=True, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
     return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 
@@ -103,6 +109,9 @@ def build_oracle_cli(repo_root: str, work_dir: str) -> str:
     lock_src = os.path.join(repo_root, "package.lock")
     if os.path.exists(lock_src):
         shutil.copy2(lock_src, os.path.join(ws_dir, "package.lock"))
+    fr = run(["blood", "pkg", "fetch"], cwd=ws_dir)
+    if fr.returncode != 0:
+        raise RuntimeError(f"Failed to fetch dependencies for viewer_oracle_cli (rc={fr.returncode})")
     cli_out = os.path.join(work_dir, "viewer_oracle_cli")
     r = run(["blood", "build", "--release", "-o", cli_out], cwd=os.path.join(ws_dir, "cli"))
     if r.returncode != 0 or not os.path.exists(cli_out):
@@ -128,9 +137,36 @@ def write_summary_md(path: str, report: dict) -> None:
             f"| `{name}` | **{s['status']}** | {s['passed']} / {s['total']} | "
             f"{s['failed']} | {s['false_accepts']} | {s.get('notes', '')} |"
         )
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w") as f:
+    if report.get("error"):
+        lines.extend(["", f"Error: `{report['error']}`"])
+    out_abs = os.path.abspath(path)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    gh_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    append = bool(gh_summary and out_abs == os.path.abspath(gh_summary))
+    with open(out_abs, "a" if append else "w") as f:
+        if append:
+            f.write("\n")
         f.write("\n".join(lines) + "\n")
+
+
+def clear_stale_work_outputs(work_dir: str) -> None:
+    for fname in ("wasm_smoke.json", "report_v1.json", "report_v2.json", "report_v3.json", "gltf_web_viewer.wasm", "viewer_oracle_cli"):
+        p = os.path.join(work_dir, fname)
+        if os.path.exists(p):
+            os.unlink(p)
+    for dname in ("blood_out_v1", "blood_out_v2", "blood_out_v3"):
+        p = os.path.join(work_dir, dname)
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+
+
+def write_report(report_path: str, summary_path: str, report: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(report_path)), exist_ok=True)
+    with open(report_path, "w") as f:
+        json.dump(report, f, indent=2)
+        f.write("\n")
+    if summary_path:
+        write_summary_md(summary_path, report)
 
 
 def main() -> int:
@@ -156,17 +192,42 @@ def main() -> int:
     with open(PINS_PATH, "r") as f:
         pins = json.load(f)
 
+    blood_version = get_version_line(["blood", "--version"])
+    blender_version = "skipped" if args.skip_blender else get_version_line([args.blender, "--version"])
+    suites: dict[str, dict] = {}
+    totals = {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "false_accepts": 0}
+
+    def fail_report(msg: str, rc: int = 1) -> int:
+        print(f"ERROR: {msg}", file=sys.stderr)
+        totals["failed"] += 1
+        totals["total"] += 1
+        report = {
+            "schema": "blood-conformance-report-v1",
+            "repo": "TON14/blood-gltf-viewer",
+            "commit": get_git_commit(repo_root),
+            "blood_version": blood_version,
+            "blender_version": blender_version,
+            "pinned_commits": pins,
+            "suites": suites,
+            "totals": totals,
+            "overall_status": "FAIL",
+            "error": msg,
+        }
+        write_report(args.report, args.summary, report)
+        return rc
+
     if args.models_dir:
         models_dir = os.path.abspath(args.models_dir)
     elif args.fetch:
-        models_dir = fetch_gltf_samples(os.path.abspath(args.cache_dir), pins["upstreams"]["glTF-Sample-Assets"])
+        try:
+            models_dir = fetch_gltf_samples(os.path.abspath(args.cache_dir), pins["upstreams"]["glTF-Sample-Assets"])
+        except Exception as exc:
+            return fail_report(f"fetch failed: {exc}")
     else:
-        print("ERROR: provide --models-dir or --fetch", file=sys.stderr)
-        return 2
+        return fail_report("provide --models-dir or --fetch", rc=2)
 
     if not os.path.isdir(models_dir):
-        print(f"ERROR: models directory does not exist: {models_dir}", file=sys.stderr)
-        return 2
+        return fail_report(f"models directory does not exist: {models_dir}", rc=2)
 
     owned_tmp = None
     work_dir = os.path.abspath(args.work_dir) if args.work_dir else ""
@@ -174,13 +235,9 @@ def main() -> int:
         owned_tmp = tempfile.TemporaryDirectory(prefix="blood-viewer-conf-")
         work_dir = owned_tmp.name
     os.makedirs(work_dir, exist_ok=True)
+    clear_stale_work_outputs(work_dir)
 
-    blood_version = get_version_line(["blood", "--version"])
-    blender_version = "skipped" if args.skip_blender else get_version_line([args.blender, "--version"])
     oracle_dir = os.path.join(HERE, "viewer_oracle")
-
-    suites: dict[str, dict] = {}
-    totals = {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "false_accepts": 0}
 
     def record(name: str, passed: int, failed: int, skipped: int = 0, false_accepts: int = 0, notes: str = "", details=None):
         total = passed + failed
@@ -246,7 +303,8 @@ def main() -> int:
                 smoke_cmd.append("--quick")
             sr = run(smoke_cmd)
             if os.path.exists(smoke_json):
-                sd = json.load(open(smoke_json))
+                with open(smoke_json, "r") as f:
+                    sd = json.load(f)
                 p_cnt = sum(1 for x in sd["results"] if x["status"] in ("pass", "expected_reject_pass"))
                 f_cnt = sum(1 for x in sd["results"] if x["status"] == "fail")
                 sk_cnt = sum(1 for x in sd["results"] if x["status"] == "skipped")
@@ -269,6 +327,8 @@ def main() -> int:
             ref_v1 = os.path.abspath(args.ref_v1) if args.ref_v1 else os.path.join(work_dir, "ref_v1")
             v1_ok_gen = True
             if not args.ref_v1:
+                if os.path.isdir(ref_v1):
+                    shutil.rmtree(ref_v1)
                 gr1 = run([
                     py, os.path.join(oracle_dir, "oracle.py"), "generate",
                     "--models-dir", models_dir, "--ref-dir", ref_v1, "--blender", args.blender,
@@ -285,7 +345,8 @@ def main() -> int:
                     "--report", v1_json,
                 ])
                 if os.path.exists(v1_json):
-                    d1 = json.load(open(v1_json))
+                    with open(v1_json, "r") as f:
+                        d1 = json.load(f)
                     res1 = d1["results"]
                     p1 = sum(1 for x in res1 if x["ok"]) + (1 if d1["cesium_motion"]["ok"] else 0)
                     f1 = sum(1 for x in res1 if not x["ok"]) + (0 if d1["cesium_motion"]["ok"] else 1)
@@ -304,6 +365,8 @@ def main() -> int:
             hdr_args = ["--hdr-dir", os.path.abspath(args.hdr_dir)] if args.hdr_dir else []
             v2_ok_gen = True
             if not args.ref_v2:
+                if os.path.isdir(ref_v2):
+                    shutil.rmtree(ref_v2)
                 gr2 = run([
                     py, os.path.join(oracle_dir, "oracle_v2.py"), "generate",
                     "--models-dir", models_dir, *hdr_args,
@@ -322,14 +385,15 @@ def main() -> int:
                     "--work-dir", work_dir, *sheet2, "--report", v2_json,
                 ])
                 if os.path.exists(v2_json):
-                    d2 = json.load(open(v2_json))
+                    with open(v2_json, "r") as f:
+                        d2 = json.load(f)
                     p2 = sum(1 for x in d2["results"] if x["ok"])
                     f2 = sum(1 for x in d2["results"] if not x["ok"])
                     if cr2.returncode != 0 and f2 == 0:
                         f2 = 1
                     record(
                         "blender_oracle_v2", p2, f2, 0, int(d2.get("false_accepts", 0)),
-                        notes="KTX2 BasisU + Cycles HDR IBL",
+                        notes="KTX2 BasisU + Cycles HDR IBL (env=1.0 checks sensitivity vs env=0.25)",
                         details=d2,
                     )
                 else:
@@ -339,6 +403,8 @@ def main() -> int:
             ref_v3 = os.path.abspath(args.ref_v3) if args.ref_v3 else os.path.join(work_dir, "ref_v3")
             v3_ok_gen = True
             if not args.ref_v3:
+                if os.path.isdir(ref_v3):
+                    shutil.rmtree(ref_v3)
                 gr3 = run([
                     py, os.path.join(oracle_dir, "oracle_v3.py"), "generate",
                     "--models-dir", models_dir, "--ref-dir", ref_v3, "--blender", args.blender,
@@ -356,14 +422,15 @@ def main() -> int:
                     "--work-dir", work_dir, *sheet3, "--report", v3_json,
                 ])
                 if os.path.exists(v3_json):
-                    d3 = json.load(open(v3_json))
+                    with open(v3_json, "r") as f:
+                        d3 = json.load(f)
                     p3 = sum(1 for x in d3["results"] if x["ok"])
                     f3 = sum(1 for x in d3["results"] if not x["ok"])
                     if cr3.returncode != 0 and f3 == 0:
                         f3 = 1
                     record(
                         "blender_oracle_v3", p3, f3, 0, int(d3.get("false_accepts", 0)),
-                        notes="Draco visual oracle (morph_primitives_draco capped at 0.89 IoU)",
+                        notes="Draco visual oracle (morph_primitives_draco uses 0.89 IoU floor)",
                         details=d3,
                     )
                 else:
@@ -383,18 +450,15 @@ def main() -> int:
             "totals": totals,
             "overall_status": overall,
         }
-        os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)
-        with open(args.report, "w") as f:
-            json.dump(report, f, indent=2)
-            f.write("\n")
-        if args.summary:
-            write_summary_md(args.summary, report)
+        write_report(args.report, args.summary, report)
 
         print(
             f"\nOVERALL: {overall} ({totals['passed']}/{totals['total']} passed, "
             f"{totals['failed']} failed, {totals['skipped']} skipped, {totals['false_accepts']} false_accepts)"
         )
         return 0 if overall == "PASS" else 1
+    except Exception as exc:
+        return fail_report(f"unhandled error: {exc}")
     finally:
         if owned_tmp is not None:
             owned_tmp.cleanup()

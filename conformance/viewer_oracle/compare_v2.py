@@ -31,11 +31,90 @@ def rgb_corr(ref_rgba: np.ndarray, got_rgba: np.ndarray) -> tuple:
     gg = got_rgba[mask, :3].astype(np.float64)
     cs = []
     for c in range(3):
-        if rr[:, c].std() > 1e-3 and gg[:, c].std() > 1e-3:
+        r_flat = rr[:, c].std() <= 1e-3
+        g_flat = gg[:, c].std() <= 1e-3
+        if not r_flat and not g_flat:
             cs.append(float(np.corrcoef(rr[:, c], gg[:, c])[0, 1]))
-        else:
+        elif r_flat and g_flat:
             cs.append(1.0 if abs(rr[:, c].mean() - gg[:, c].mean()) < 40.0 else 0.0)
+        else:
+            cs.append(0.0)
     return (cs[0], cs[1], cs[2], float(sum(cs) / 3.0))
+
+
+def mean_luma_fg(rgba: np.ndarray) -> float:
+    mask = rgba[:, :, 3] > 127
+    if not mask.any():
+        return 0.0
+    rgb = rgba[mask, :3].astype(np.float64)
+    return float((rgb @ np.array([0.2126, 0.7152, 0.0722])).mean())
+
+
+def evaluate_v2_case(m: dict, stats: dict, *, is_hdr: bool) -> list[str]:
+    min_luma = 0.65 if is_hdr else 0.40
+    reasons = []
+    if m["ref_px"] <= 500:
+        reasons.append(f"ref_px={m['ref_px']}<=500")
+    if m["iou"] < 0.95:
+        reasons.append(f"iou={m['iou']:.4f}<0.95")
+    if m["bbox_err_px"] > 4:
+        reasons.append(f"bbox_err={m['bbox_err_px']}>4")
+    if m["got_px"] <= 500:
+        reasons.append(f"got_px={m['got_px']}<=500")
+    if m["fg_luma_corr"] < min_luma:
+        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<{min_luma}")
+    if int(stats.get("tex", 0)) <= 0 or int(stats.get("tex_skipped", -1)) != 0:
+        reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
+    return reasons
+
+
+def evaluate_env_sensitivity(ref_rgba: np.ndarray, base_rgba: np.ndarray, got_rgba: np.ndarray, stats: dict) -> tuple[list[str], dict]:
+    m = oracle.compare_pair(ref_rgba, got_rgba)
+    vs_base = oracle.compare_pair(base_rgba, got_rgba)
+    reasons = []
+    if m["ref_px"] <= 500:
+        reasons.append(f"ref_px={m['ref_px']}<=500")
+    if m["iou"] < 0.95:
+        reasons.append(f"iou={m['iou']:.4f}<0.95")
+    if m["bbox_err_px"] > 4:
+        reasons.append(f"bbox_err={m['bbox_err_px']}>4")
+    if m["got_px"] <= 500:
+        reasons.append(f"got_px={m['got_px']}<=500")
+    if m["fg_luma_corr"] < 0.40:
+        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<0.40")
+    if vs_base["fg_luma_corr"] < 0.50:
+        reasons.append(f"luma_r_vs_025={vs_base['fg_luma_corr']:.4f}<0.50")
+    if int(stats.get("tex", 0)) <= 0 or int(stats.get("tex_skipped", -1)) != 0:
+        reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
+
+    base_luma = mean_luma_fg(base_rgba)
+    got_luma = mean_luma_fg(got_rgba)
+    luma_delta = got_luma - base_luma
+    both = (base_rgba[:, :, 3] > 127) & (got_rgba[:, :, 3] > 127)
+    rgb_mae_vs_base = (
+        float(np.abs(got_rgba[both, :3].astype(np.float64) - base_rgba[both, :3].astype(np.float64)).mean())
+        if both.any() else 0.0
+    )
+    if luma_delta < 15.0:
+        reasons.append(f"luma_delta={luma_delta:.2f}<15.0")
+    if rgb_mae_vs_base < 15.0:
+        reasons.append(f"rgb_mae_vs_025={rgb_mae_vs_base:.2f}<15.0")
+    info = {
+        "ref_case": "damaged_helmet_hdr",
+        "luma_env_025": round(base_luma, 2),
+        "luma_env_100": round(got_luma, 2),
+        "luma_delta": round(luma_delta, 2),
+        "rgb_mae_vs_025": round(rgb_mae_vs_base, 2),
+        "luma_corr_vs_ref": m["fg_luma_corr"],
+        "luma_corr_vs_025": vs_base["fg_luma_corr"],
+        "ok": (
+            luma_delta >= 15.0
+            and rgb_mae_vs_base >= 15.0
+            and m["fg_luma_corr"] >= 0.40
+            and vs_base["fg_luma_corr"] >= 0.50
+        ),
+    }
+    return reasons, info
 
 
 def checker_bg(w: int, h: int, cell: int = 12) -> np.ndarray:
@@ -94,7 +173,7 @@ def load_font(size: int):
     return ImageFont.load_default()
 
 
-def run_case(cli_bin: str, c: dict, out_png: str, env_override=None, label_suffix="") -> dict:
+def run_case(cli_bin: str, c: dict, out_png: str, env_override=None, label_suffix="", base_rgba=None) -> dict:
     case_id = c["id"] + label_suffix
     if not os.path.exists(c["path"]):
         return {
@@ -118,7 +197,16 @@ def run_case(cli_bin: str, c: dict, out_png: str, env_override=None, label_suffi
         used_env = float(c.get("env_strength", 1.0) if env_override is None else env_override)
         cmd.extend(["--hdr", c["env_hdr"], "--env-strength", str(used_env)])
 
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return {
+            "id": case_id,
+            "ok": False,
+            "neg_ok": True,
+            "error": "cli timed out after 180s",
+            "env_strength": used_env,
+        }
     if r.returncode != 0 or not os.path.exists(out_png):
         return {
             "id": case_id,
@@ -128,11 +216,10 @@ def run_case(cli_bin: str, c: dict, out_png: str, env_override=None, label_suffi
             "env_strength": used_env,
         }
 
-    ref = np.asarray(Image.open(c["ref_png"]).convert("RGBA"))
-    got = np.asarray(Image.open(out_png).convert("RGBA"))
+    ref = oracle.read_rgba(c["ref_png"])
+    got = oracle.read_rgba(out_png)
     m = oracle.compare_pair(ref, got)
     rc, gc, bc, mc = rgb_corr(ref, got)
-    blank_m = oracle.compare_pair(ref, np.zeros_like(got))
     vflip_m = oracle.compare_pair(ref, got[::-1, :, :])
     stats = oracle.parse_cli_stats(r.stdout.strip())
     ref_m = ref[:, :, 3] > 127
@@ -140,48 +227,69 @@ def run_case(cli_bin: str, c: dict, out_png: str, env_override=None, label_suffi
     ref_mean = ref[ref_m, :3].mean(axis=0).round(1).tolist() if ref_m.any() else [0, 0, 0]
     got_mean = got[got_m, :3].mean(axis=0).round(1).tolist() if got_m.any() else [0, 0, 0]
 
-    min_luma = 0.65 if c.get("env_hdr") else 0.40
-    tex_ok = int(stats.get("tex", 0)) > 0 and int(stats.get("tex_skipped", -1)) == 0
-    neg_ok = blank_m["iou"] < 0.05
-    metric_ok = (
-        m["iou"] >= 0.95
-        and m["bbox_err_px"] <= 4
-        and m["got_px"] > 500
-        and m["fg_luma_corr"] >= min_luma
-        and tex_ok
-    )
-    reasons = []
-    if m["iou"] < 0.95:
-        reasons.append(f"iou={m['iou']:.4f}<0.95")
-    if m["bbox_err_px"] > 4:
-        reasons.append(f"bbox_err={m['bbox_err_px']}>4")
-    if m["got_px"] <= 500:
-        reasons.append(f"got_px={m['got_px']}<=500")
-    if m["fg_luma_corr"] < min_luma:
-        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<{min_luma}")
-    if not tex_ok:
-        reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
-    if not neg_ok:
-        reasons.append(f"neg_blank_iou={blank_m['iou']:.3f}>=0.05")
+    env_sensitivity = None
+    compared_against_ref = f"{c['id']} ({c.get('render_engine', '')})"
+    neg_accepted = []
+    neg_metrics = {}
+    if env_override is not None and base_rgba is not None:
+        compared_against_ref = f"{c['id']} (env={c.get('env_strength', 1.0)} ref; checks --env-strength sensitivity)"
+        reasons, env_sensitivity = evaluate_env_sensitivity(ref, base_rgba, got, stats)
+        base_neg = oracle.make_negative_controls(got)
+        flat_white = got.copy()
+        fg_mask = flat_white[:, :, 3] > 127
+        if fg_mask.any():
+            flat_white[fg_mask] = [255, 255, 255, 255]
+        else:
+            flat_white[:, :] = [255, 255, 255, 255]
+        neg_set = {
+            **base_neg,
+            "flat_white": flat_white,
+            "copy_of_025": base_rgba.copy(),
+        }
+        for neg_name, neg_img in neg_set.items():
+            neg_r, _ = evaluate_env_sensitivity(ref, base_rgba, neg_img, stats)
+            nm = oracle.compare_pair(ref, neg_img)
+            neg_metrics[neg_name] = {"iou": nm["iou"], "luma_r": nm["fg_luma_corr"], "rejected": len(neg_r) > 0}
+            if not neg_r:
+                neg_accepted.append(neg_name)
+    else:
+        is_hdr = bool(c.get("env_hdr"))
+        reasons = evaluate_v2_case(m, stats, is_hdr=is_hdr)
+        for neg_name, neg_img in oracle.make_negative_controls(got).items():
+            nm = oracle.compare_pair(ref, neg_img)
+            neg_r = evaluate_v2_case(nm, stats, is_hdr=is_hdr)
+            neg_metrics[neg_name] = {"iou": nm["iou"], "luma_r": nm["fg_luma_corr"], "rejected": len(neg_r) > 0}
+            if not neg_r:
+                neg_accepted.append(neg_name)
 
-    return {
+    neg_ok = len(neg_accepted) == 0
+    if not neg_ok:
+        reasons.append(f"neg_accepted={neg_accepted}")
+
+    out = {
         "id": case_id,
         "engine": c.get("render_engine", ""),
+        "compared_against_ref": compared_against_ref,
         "env_strength": used_env,
-        "ok": bool(metric_ok and neg_ok),
-        "neg_ok": bool(neg_ok),
+        "ok": len(reasons) == 0,
+        "neg_ok": neg_ok,
+        "neg_accepted": neg_accepted,
+        "neg_controls": neg_metrics,
         "fail_reasons": reasons,
         "metrics": m,
         "rgb_corr": {"r": round(rc, 4), "g": round(gc, 4), "b": round(bc, 4), "mean": round(mc, 4)},
         "ref_rgb_mean": ref_mean,
         "got_rgb_mean": got_mean,
-        "neg_blank_iou": blank_m["iou"],
+        "neg_blank_iou": neg_metrics["blank"]["iou"],
         "neg_vflip_iou": vflip_m["iou"],
         "stats": stats,
         "stdout": r.stdout.strip(),
         "ref_arr": ref,
         "got_arr": got,
     }
+    if env_sensitivity is not None:
+        out["env_sensitivity"] = env_sensitivity
+    return out
 
 
 def save_contact_sheet(rows: list, out_path: str):
@@ -297,10 +405,23 @@ def main() -> int:
         rows = []
         for c in cases:
             out_png = os.path.join(out_dir, f"{c['id']}.png")
-            rows.append(run_case(args.cli_bin, c, out_png))
+            base_row = run_case(args.cli_bin, c, out_png)
+            rows.append(base_row)
             if c.get("env_hdr") and c.get("env_strength", 1.0) != 1.0:
                 out_png_1 = os.path.join(out_dir, f"{c['id']}_env1.png")
-                rows.append(run_case(args.cli_bin, c, out_png_1, env_override=1.0, label_suffix="_env1.0"))
+                base_arr = base_row.get("got_arr")
+                if base_arr is None:
+                    rows.append({
+                        "id": f"{c['id']}_env1.0",
+                        "ok": False,
+                        "neg_ok": True,
+                        "error": f"baseline {c['id']} failed; cannot verify env sensitivity",
+                    })
+                else:
+                    rows.append(run_case(
+                        args.cli_bin, c, out_png_1,
+                        env_override=1.0, label_suffix="_env1.0", base_rgba=base_arr,
+                    ))
 
         if args.sheet:
             save_contact_sheet(rows, args.sheet)
@@ -319,6 +440,10 @@ def main() -> int:
                 continue
             m = r["metrics"]
             st = r["stats"]
+            env_tag = ""
+            if "env_sensitivity" in r:
+                es = r["env_sensitivity"]
+                env_tag = f" [dluma={es['luma_delta']:+.1f} dmae={es['rgb_mae_vs_025']:.1f} lr025={es['luma_corr_vs_025']:+.3f}]"
             reason_s = f" [{', '.join(r['fail_reasons'])}]" if r["fail_reasons"] else ""
             print(
                 f"  {'PASS' if r['ok'] else 'FAIL'} {r['id']:28s} env={str(r['env_strength']):4s} "
@@ -327,7 +452,7 @@ def main() -> int:
                 f"rgb_r={r['rgb_corr']['mean']:+.4f} tex={st.get('tex', '?')}/{st.get('tex_skipped', '?')} "
                 f"load={st.get('load_ms', 0):.1f}ms bake={st.get('bake_ms', 0):.1f}ms "
                 f"render={st.get('render_ms', 0):.1f}ms "
-                f"(neg blank={r['neg_blank_iou']:.3f} vflip={r['neg_vflip_iou']:.3f}){reason_s}"
+                f"(neg blank={r['neg_blank_iou']:.3f} vflip={r['neg_vflip_iou']:.3f}){env_tag}{reason_s}"
             )
             json_rows.append({k: v for k, v in r.items() if k not in ("ref_arr", "got_arr")})
 

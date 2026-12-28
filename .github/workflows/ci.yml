@@ -73,10 +73,21 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Ensure clang and lld are available
+        run: |
+          set -euo pipefail
+          if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld clang
+          fi
+          clang --version | head -n 1
+          wasm-ld --version | head -n 1
+
       - name: Check, lint, and test
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test

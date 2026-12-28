@@ -31,20 +31,6 @@ def read_uleb128(data: bytes, pos: int, end: int) -> tuple[int, int]:
             raise ValueError("LEB128 u32 too long")
 
 
-def skip_sleb128(data: bytes, pos: int, end: int) -> int:
-    count = 0
-    while True:
-        if pos >= end:
-            raise ValueError("truncated signed LEB128")
-        byte = data[pos]
-        pos += 1
-        count += 1
-        if count > 5:
-            raise ValueError("signed LEB128 too long")
-        if (byte & 0x80) == 0:
-            return pos
-
-
 def read_name(data: bytes, pos: int, end: int) -> tuple[str, int]:
     n, pos = read_uleb128(data, pos, end)
     if pos + n > end:

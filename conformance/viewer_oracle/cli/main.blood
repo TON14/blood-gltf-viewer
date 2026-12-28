@@ -20,16 +20,28 @@ priv fn parent_dir(path: str) -> str {
     }
 }
 
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ci_ascii(path: str, suffix_lower: str) -> bool {
+    let n = suffix_lower.len()
+    if path.len() < n { return false }
+    let start = path.len() - n
+    for i in 0..n {
+        if lower_ascii(path.byte(start + i)) != suffix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn ends_with_ci_gltf(path: str) -> bool {
-    if path.len() < 5 { return false }
-    let s = path[(path.len() - 5)..path.len()]
-    s == ".gltf" || s == ".GLTF"
+    ends_with_ci_ascii(path, ".gltf")
 }
 
 priv fn ends_with_ci_bundle(path: str) -> bool {
-    if path.len() < 7 { return false }
-    let s = path[(path.len() - 7)..path.len()]
-    s == ".bundle" || s == ".BUNDLE"
+    ends_with_ci_ascii(path, ".bundle")
 }
 
 layer DirLoader(base_dir: str): gltf.ResourceLoader needs { std.sys.Fs } {
@@ -49,10 +61,14 @@ priv fn outln(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
 }
 
+priv fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
 priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() < 15 {
-        outln("usage: viewer_oracle_cli <model> <out.png> <w> <h> <anim|-1> <t> <ex> <ey> <ez> <tx> <ty> <tz> <yfov> <znear> <zfar> [--hdr <path>] [--env-strength <f32>] [--bundle]")
+        errln("usage: viewer_oracle_cli <model> <out.png> <w> <h> <anim|-1> <t> <ex> <ey> <ez> <tx> <ty> <tz> <yfov> <znear> <zfar> [--hdr <path>] [--env-strength <f32>] [--bundle]")
         return 2
     }
     let model_p = args[0]
@@ -79,21 +95,21 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let flag = args[ai]
         if flag == "--hdr" {
             if ai + 1 >= args.len() {
-                outln("missing value for --hdr")
+                errln("missing value for --hdr")
                 return 2
             }
             hdr_path = .Some(args[ai + 1].clone())
             ai = ai + 2
         } else if flag == "--env-strength" {
             if ai + 1 >= args.len() {
-                outln("missing value for --env-strength")
+                errln("missing value for --env-strength")
                 return 2
             }
             env_strength = try {
                 std.num.parse_f64(args[ai + 1])?.to_f32()
             } catch {
                 _ => {
-                    outln("invalid --env-strength: ${args[ai + 1]}")
+                    errln("invalid --env-strength: ${args[ai + 1]}")
                     return 2
                 }
             }
@@ -102,7 +118,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             is_bundle = true
             ai = ai + 1
         } else {
-            outln("unknown flag: ${flag}")
+            errln("unknown flag: ${flag}")
             return 2
         }
     }
@@ -111,7 +127,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         std.sys.Fs.read(model_p)?
     } catch {
         e => {
-            outln("read error: ${e}")
+            errln("read error: ${e}")
             return 1
         }
     }
@@ -122,7 +138,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             gltf_render.load_gltf_bundle_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
         } catch {
             e => {
-                outln("load bundle error: ${e.message}")
+                errln("load bundle error: ${e.message}")
                 return 1
             }
         }
@@ -134,7 +150,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
         } catch {
             e => {
-                outln("load gltf error: ${e.message}")
+                errln("load gltf error: ${e.message}")
                 return 1
             }
         }
@@ -143,7 +159,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             gltf_render.load_glb(raw.view_of(), limits)?
         } catch {
             e => {
-                outln("load glb error: ${e.message}")
+                errln("load glb error: ${e.message}")
                 return 1
             }
         }
@@ -158,7 +174,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 std.sys.Fs.read(hp)?
             } catch {
                 e => {
-                    outln("hdr read error: ${e}")
+                    errln("hdr read error: ${e}")
                     return 1
                 }
             }
@@ -167,7 +183,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 gltf_render.bake_ibl(hdr_raw.view_of(), 64, 64, 5, 32)?
             } catch {
                 e => {
-                    outln("ibl bake error: ${e.message}")
+                    errln("ibl bake error: ${e.message}")
                     return 1
                 }
             }
@@ -200,7 +216,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         gltf_render.Framebuffer.new(w, h)?
     } catch {
         e => {
-            outln("fb error: ${e.message}")
+            errln("fb error: ${e.message}")
             return 1
         }
     }
@@ -211,7 +227,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         fb.to_png()?
     } catch {
         e => {
-            outln("png error: ${e.message}")
+            errln("png error: ${e.message}")
             return 1
         }
     }
@@ -219,7 +235,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         std.sys.Fs.write(out_p, png)?
     } catch {
         e => {
-            outln("write error: ${e}")
+            errln("write error: ${e}")
             return 1
         }
     }
@@ -227,11 +243,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     0
 }
 
-pub fn main() {
+pub fn main() -> u8 {
     let code = provide { std.sys.Host } { run() }
-    if code != 0 {
-        // exit non-zero cleanly via panic-free assert? Actually Blood main returns ()
-        // so write error message above; let's check std.os.exit if available later.
-        assert(false)
-    }
+    if code < 0 { 1u8 } else if code > 255 { 1u8 } else { code.to_u8() }
 }

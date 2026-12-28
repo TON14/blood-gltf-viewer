@@ -47,8 +47,8 @@ python3 conformance/run.py --fetch
   - `wasm_imports`: `1 / 1` (`1,473,079 B` raw / `515,342 B` deterministic gzip `-9`, `0` imports).
   - `wasm_smoke`: `21 / 21` (`17 / 18` Draco assets + `1` expected clean `unsupported required extension` rejection on `SunglassesKhronos` which declares `EXT_texture_webp`, plus `BoxTextured`, `DamagedHelmet`, and animated `CesiumMan` with `viewer_eval_pose` motion check `1.4031`).
   - `blender_oracle_v1`: `7 / 7` (core GLBs, `CesiumMan` skinning motion `0.4438` vs Blender `0.4399`, `BrainStem` `KHR_meshopt_compression`).
-  - `blender_oracle_v2`: `5 / 5` (`KTX2 BasisU` + `Cycles` HDR IBL at `env=0.25` and `env=1.0`).
-  - `blender_oracle_v3`: `4 / 4` (Draco visual oracle; `morph_primitives_draco` uses an explicit `0.89` IoU cap vs `0.9052` baseline because static morph target weights are not yet implemented).
+  - `blender_oracle_v2`: `5 / 5` (`KTX2 BasisU` + `Cycles` HDR IBL at `env=0.25`; `damaged_helmet_hdr_env1.0` verifies `--env-strength` sensitivity directly against `env=0.25` rather than a separate Cycles `env=1.0` render).
+  - `blender_oracle_v3`: `4 / 4` (Draco visual oracle; `morph_primitives_draco` uses an explicit `0.89` IoU / `0.05` luma_r floor vs `0.9052` / `+0.1184` baseline because static morph target weights are not yet implemented).
 
 ## Verification (`v0.4.0`)
 
