@@ -1,18 +1,5 @@
 namespace gltf_render
 
 // Pure-Blood, zero-FFI CPU PBR glTF 2.0 / GLB renderer (`caps: []`).
-// Reuses TON14/blood-gltf v0.6.0 (incl. TON14/blood-meshopt v0.1.0), pkg/math, and pkg/image.
-
-pub fn render_to_png(scene: LoadedScene, cam: Camera, config: RenderConfig, w: u32, h: u32) -> Vec<u8> fails { Error } {
-    let fb = Framebuffer.new(w, h)?
-    render_scene(scene, cam, config, mut fb)
-    fb.to_png()?
-}
-
-pub fn load_glb_and_render(bytes: [u8], w: u32, h: u32) -> Framebuffer fails { Error } {
-    let scene = load_glb(bytes, gltf.Limits.default())?
-    let cam = default_camera(scene, 0.55, 0.25, 2.3, 0.7853981633974483)
-    let fb = Framebuffer.new(w, h)?
-    render_scene(scene, cam, RenderConfig.default(), mut fb)
-    fb
-}
+// Reuses TON14/blood-gltf v0.7.0 (incl. blood-draco v0.1.0, blood-meshopt v0.1.0),
+// TON14/blood-hdr v0.1.0, TON14/blood-ktx v0.2.0, pkg/math, and pkg/image.

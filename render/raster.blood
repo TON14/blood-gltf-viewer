@@ -20,6 +20,46 @@ priv struct BlendTri {
     flip_winding: bool
 }
 
+priv struct PreparedTri {
+    v0: Vertex
+    v1: Vertex
+    v2: Vertex
+    sx0: f32
+    sy0: f32
+    sz0: f32
+    iw0: f32
+    sx1: f32
+    sy1: f32
+    sz1: f32
+    iw1: f32
+    sx2: f32
+    sy2: f32
+    sz2: f32
+    iw2: f32
+    inv_area: f32
+    x0: i64
+    x1: i64
+    y0: i64
+    y1: i64
+    is_back: bool
+    mat_idx: Option<u64>
+    has_tangent: bool
+    flip_winding: bool
+    dpdx: math.Vec3
+    dpdy: math.Vec3
+    duvdx: [f32; 2]
+    duvdy: [f32; 2]
+}
+
+priv struct BandBuf {
+    y_start: u32
+    y_end: u32
+    pixels: Vec<u8>
+    depth: Vec<f32>
+    opaque_idxs: Vec<u32>
+    blend_idxs: Vec<u32>
+}
+
 priv fn lerp_v(a: Vertex, b: Vertex, t: f32) -> Vertex {
     Vertex {
         clip: a.clip.add(b.clip.sub(a.clip).scale(t)),
@@ -122,6 +162,39 @@ pub fn compute_skin_matrix(joints: [u16; 4], weights: [f32; 4], joint_mats: [mat
         }
     }
     skin_m
+}
+
+priv fn apply_morph_deltas(
+    prim: LoadedPrim,
+    vi: u64,
+    morph_w: [f32],
+    p_in: math.Vec3,
+    n_in: math.Vec3,
+    t_in: math.Vec4,
+) -> (math.Vec3, math.Vec3, math.Vec4) {
+    let nt = std.num.min<u64>(prim.morph_targets.len(), morph_w.len())
+    if nt == 0 { return (p_in, n_in, t_in) }
+    let p = p_in
+    let n = n_in
+    let t = t_in
+    for k in 0..nt {
+        let wk = morph_w[k]
+        if wk == 0.0 || !std.f32.is_finite(wk) { continue }
+        let mt = prim.morph_targets[k]
+        if vi < mt.pos_deltas.len() {
+            let d = mt.pos_deltas[vi]
+            p = math.Vec3.new(p.x + d[0] * wk, p.y + d[1] * wk, p.z + d[2] * wk)
+        }
+        if vi < mt.nrm_deltas.len() {
+            let d = mt.nrm_deltas[vi]
+            n = math.Vec3.new(n.x + d[0] * wk, n.y + d[1] * wk, n.z + d[2] * wk)
+        }
+        if vi < mt.tan_deltas.len() {
+            let d = mt.tan_deltas[vi]
+            t = math.Vec4.new(t.x + d[0] * wk, t.y + d[1] * wk, t.z + d[2] * wk, t.w)
+        }
+    }
+    (p, n, t)
 }
 
 priv fn sample_tex_ref(scene: LoadedScene, atlas: [u8], tr: LoadedTexRef, uv0: [f32; 2], uv1: [f32; 2]) -> Option<[f32; 4]> {
@@ -291,44 +364,49 @@ priv fn shade_fragment(
     let diff_g = base_g * (1.0 - metallic)
     let diff_b = base_b * (1.0 - metallic)
 
-    let a_rough = roughness * roughness
-    let a2 = a_rough * a_rough
-    let k_g = ((roughness + 1.0) * (roughness + 1.0)) * 0.125
-    let inv_pi = std.f32.INV_PI
-
-    // Key light + soft fill light (Cook-Torrance GGX)
-    let l1 = config.key_light_dir.normalize_or_zero()
-    let l2 = math.Vec3.new(-0.55, 0.25, -0.65).normalize_or_zero()
     let col_r: f32 = 0.0
     let col_g: f32 = 0.0
     let col_b: f32 = 0.0
-    for li in 0..2 {
-        let l = if li == 0 { l1 } else { l2 }
-        let rad_r: f32 = if li == 0 { 2.6 } else { 0.85 }
-        let rad_g: f32 = if li == 0 { 2.55 } else { 0.90 }
-        let rad_b: f32 = if li == 0 { 2.45 } else { 1.05 }
-        let n_dot_l = std.f32.max(n.dot(l), 0.0)
-        if n_dot_l > 0.0 {
-            let h = v.add(l).try_normalize() ?? n
-            let n_dot_h = std.f32.max(n.dot(h), 0.0)
-            let v_dot_h = std.f32.max(v.dot(h), 0.0)
-            let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
-            let d_ggx = a2 / std.f32.max(std.f32.PI * denom * denom, 1.0e-6)
-            let gv = n_dot_v / (n_dot_v * (1.0 - k_g) + k_g)
-            let gl = n_dot_l / (n_dot_l * (1.0 - k_g) + k_g)
-            let g_term = gv * gl
-            let one_m = 1.0 - v_dot_h
-            let fres = one_m * one_m * one_m * one_m * one_m
-            let fr = f0_r + (1.0 - f0_r) * fres
-            let fg = f0_g + (1.0 - f0_g) * fres
-            let fb = f0_b + (1.0 - f0_b) * fres
-            let spec_scale = (d_ggx * g_term) / std.f32.max(4.0 * n_dot_v * n_dot_l, 0.001)
-            let kd_r = (1.0 - fr) * diff_r * inv_pi
-            let kd_g = (1.0 - fg) * diff_g * inv_pi
-            let kd_b = (1.0 - fb) * diff_b * inv_pi
-            col_r = col_r + (kd_r + fr * spec_scale) * rad_r * n_dot_l
-            col_g = col_g + (kd_g + fg * spec_scale) * rad_g * n_dot_l
-            col_b = col_b + (kd_b + fb * spec_scale) * rad_b * n_dot_l
+
+    let use_studio = match ibl {
+        .Some(_) => config.studio_lights_with_ibl,
+        .None => true,
+    }
+    if use_studio {
+        let a_rough = roughness * roughness
+        let a2 = a_rough * a_rough
+        let k_g = ((roughness + 1.0) * (roughness + 1.0)) * 0.125
+        let inv_pi = std.f32.INV_PI
+        let l1 = config.key_light_dir.normalize_or_zero()
+        let l2 = math.Vec3.new(-0.55, 0.25, -0.65).normalize_or_zero()
+        for li in 0..2 {
+            let l = if li == 0 { l1 } else { l2 }
+            let rad_r: f32 = if li == 0 { 2.6 } else { 0.85 }
+            let rad_g: f32 = if li == 0 { 2.55 } else { 0.90 }
+            let rad_b: f32 = if li == 0 { 2.45 } else { 1.05 }
+            let n_dot_l = std.f32.max(n.dot(l), 0.0)
+            if n_dot_l > 0.0 {
+                let h = v.add(l).try_normalize() ?? n
+                let n_dot_h = std.f32.max(n.dot(h), 0.0)
+                let v_dot_h = std.f32.max(v.dot(h), 0.0)
+                let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+                let d_ggx = a2 / std.f32.max(std.f32.PI * denom * denom, 1.0e-6)
+                let gv = n_dot_v / (n_dot_v * (1.0 - k_g) + k_g)
+                let gl = n_dot_l / (n_dot_l * (1.0 - k_g) + k_g)
+                let g_term = gv * gl
+                let one_m = 1.0 - v_dot_h
+                let fres = one_m * one_m * one_m * one_m * one_m
+                let fr = f0_r + (1.0 - f0_r) * fres
+                let fg = f0_g + (1.0 - f0_g) * fres
+                let fb = f0_b + (1.0 - f0_b) * fres
+                let spec_scale = (d_ggx * g_term) / std.f32.max(4.0 * n_dot_v * n_dot_l, 0.001)
+                let kd_r = (1.0 - fr) * diff_r * inv_pi
+                let kd_g = (1.0 - fg) * diff_g * inv_pi
+                let kd_b = (1.0 - fb) * diff_b * inv_pi
+                col_r = col_r + (kd_r + fr * spec_scale) * rad_r * n_dot_l
+                col_g = col_g + (kd_g + fg * spec_scale) * rad_g * n_dot_l
+                col_b = col_b + (kd_b + fb * spec_scale) * rad_b * n_dot_l
+            }
         }
     }
 
@@ -394,26 +472,20 @@ priv fn shade_fragment(
     (true, [out_r, out_g, out_b, out_a])
 }
 
-priv fn rasterize_tri(
-    mut fb: Framebuffer,
-    scene: LoadedScene,
-    atlas: [u8],
-    ibl: Option<IblEnv>,
-    ibl_intensity: f32,
-    srgb_lut: [f32],
+priv fn prepare_tri(
+    fb_w: u32,
+    fb_h: u32,
     mat: LoadedMat,
-    config: RenderConfig,
-    eye: math.Vec3,
+    mat_idx: Option<u64>,
     v0: Vertex,
     v1: Vertex,
     v2: Vertex,
     has_tangent: bool,
     flip_winding: bool,
-    write_depth: bool,
-) -> bool {
-    if !(v0.clip.w > 0.0) || !(v1.clip.w > 0.0) || !(v2.clip.w > 0.0) { return false }
-    let w_f = fb.w.to_f32()
-    let h_f = fb.h.to_f32()
+) -> Option<PreparedTri> {
+    if !(v0.clip.w > 0.0) || !(v1.clip.w > 0.0) || !(v2.clip.w > 0.0) { return .None }
+    let w_f = fb_w.to_f32()
+    let h_f = fb_h.to_f32()
     let iw0 = 1.0 / v0.clip.w
     let iw1 = 1.0 / v1.clip.w
     let iw2 = 1.0 / v2.clip.w
@@ -429,35 +501,27 @@ priv fn rasterize_tri(
     if !std.f32.is_finite(sx0) || !std.f32.is_finite(sy0) || !std.f32.is_finite(sz0) ||
        !std.f32.is_finite(sx1) || !std.f32.is_finite(sy1) || !std.f32.is_finite(sz1) ||
        !std.f32.is_finite(sx2) || !std.f32.is_finite(sy2) || !std.f32.is_finite(sz2) {
-        return false
+        return .None
     }
-
-    // Front-face CCW in NDC becomes negative signed area in Y-down screen coords.
-    // Negative-scale node transforms flip winding per glTF 2.0 section 3.7.4.
     let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
-    if area.abs() < 1.0e-5 { return false }
+    if area.abs() < 1.0e-5 { return .None }
     let is_back = if flip_winding { area < 0.0 } else { area > 0.0 }
     if is_back && !mat.double_sided {
-        return false
+        return .None
     }
     let inv_area = 1.0 / area
-
     let min_xf = std.f32.min(sx0, std.f32.min(sx1, sx2))
     let max_xf = std.f32.max(sx0, std.f32.max(sx1, sx2))
     let min_yf = std.f32.min(sy0, std.f32.min(sy1, sy2))
     let max_yf = std.f32.max(sy0, std.f32.max(sy1, sy2))
-    let wf_clamp = fb.w.to_f32()
-    let hf_clamp = fb.h.to_f32()
-    if max_xf < 0.0 || min_xf >= wf_clamp || max_yf < 0.0 || min_yf >= hf_clamp {
-        return false
+    if max_xf < 0.0 || min_xf >= w_f || max_yf < 0.0 || min_yf >= h_f {
+        return .None
     }
     let x0 = std.num.max<i64>(std.f32.floor(std.f32.max(min_xf, 0.0)).to_i64(), 0)
-    let x1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_xf, wf_clamp)).to_i64(), fb.w.to_i64() - 1)
+    let x1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_xf, w_f)).to_i64(), fb_w.to_i64() - 1)
     let y0 = std.num.max<i64>(std.f32.floor(std.f32.max(min_yf, 0.0)).to_i64(), 0)
-    let y1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_yf, hf_clamp)).to_i64(), fb.h.to_i64() - 1)
-    if x0 > x1 || y0 > y1 { return false }
-
-    // Triangle-constant cotangent frame gradients using the normal map's resolved UV set & transform
+    let y1 = std.num.min<i64>(std.f32.ceil(std.f32.min(max_yf, h_f)).to_i64(), fb_h.to_i64() - 1)
+    if x0 > x1 || y0 > y1 { return .None }
     let dpdx = v1.world.sub(v0.world)
     let dpdy = v2.world.sub(v0.world)
     let nuv0 = resolve_norm_uv(mat, v0.uv0, v0.uv1)
@@ -465,28 +529,67 @@ priv fn rasterize_tri(
     let nuv2 = resolve_norm_uv(mat, v2.uv0, v2.uv1)
     let duvdx: [f32; 2] = [nuv1[0] - nuv0[0], nuv1[1] - nuv0[1]]
     let duvdy: [f32; 2] = [nuv2[0] - nuv0[0], nuv2[1] - nuv0[1]]
+    .Some(PreparedTri {
+        v0: v0.clone(), v1: v1.clone(), v2: v2.clone(),
+        sx0, sy0, sz0, iw0,
+        sx1, sy1, sz1, iw1,
+        sx2, sy2, sz2, iw2,
+        inv_area,
+        x0, x1, y0, y1,
+        is_back,
+        mat_idx,
+        has_tangent,
+        flip_winding,
+        dpdx, dpdy,
+        duvdx, duvdy,
+    })
+}
 
-    let iw_stride = fb.w.to_u64()
-    for py in y0..(y1 + 1) {
+priv fn rasterize_prepared_band(
+    mut pixels: [u8],
+    mut depth: [f32],
+    stride_w: u64,
+    band_y0: i64,
+    band_y1: i64,
+    row_base_y: i64,
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
+    srgb_lut: [f32],
+    mat: LoadedMat,
+    config: RenderConfig,
+    eye: math.Vec3,
+    pt: PreparedTri,
+    write_depth: bool,
+) {
+    let py_start = std.num.max<i64>(pt.y0, band_y0)
+    let py_end = std.num.min<i64>(pt.y1, band_y1 - 1)
+    if py_start > py_end { return }
+
+    let v0 = pt.v0
+    let v1 = pt.v1
+    let v2 = pt.v2
+    for py in py_start..(py_end + 1) {
         let pcy = py.to_f32() + 0.5
-        let row_off = py.to_u64() * iw_stride
-        for px in x0..(x1 + 1) {
+        let row_off = (py - row_base_y).to_u64() * stride_w
+        for px in pt.x0..(pt.x1 + 1) {
             let pcx = px.to_f32() + 0.5
-            let l0 = ((sx2 - sx1) * (pcy - sy1) - (sy2 - sy1) * (pcx - sx1)) * inv_area
-            let l1 = ((sx0 - sx2) * (pcy - sy2) - (sy0 - sy2) * (pcx - sx2)) * inv_area
+            let l0 = ((pt.sx2 - pt.sx1) * (pcy - pt.sy1) - (pt.sy2 - pt.sy1) * (pcx - pt.sx1)) * pt.inv_area
+            let l1 = ((pt.sx0 - pt.sx2) * (pcy - pt.sy2) - (pt.sy0 - pt.sy2) * (pcx - pt.sx2)) * pt.inv_area
             let l2 = 1.0 - l0 - l1
             if l0 < -1.0e-5 || l1 < -1.0e-5 || l2 < -1.0e-5 { continue }
-            let z = sz0 * l0 + sz1 * l1 + sz2 * l2
+            let z = pt.sz0 * l0 + pt.sz1 * l1 + pt.sz2 * l2
             if z < 0.0 || z > 1.0 { continue }
             let di = row_off + px.to_u64()
-            if z >= fb.depth[di] { continue }
+            if z >= depth[di] { continue }
 
-            let w_interp = iw0 * l0 + iw1 * l1 + iw2 * l2
+            let w_interp = pt.iw0 * l0 + pt.iw1 * l1 + pt.iw2 * l2
             if w_interp <= 1.0e-8 { continue }
             let inv_wi = 1.0 / w_interp
-            let b0 = l0 * iw0 * inv_wi
-            let b1 = l1 * iw1 * inv_wi
-            let b2 = l2 * iw2 * inv_wi
+            let b0 = l0 * pt.iw0 * inv_wi
+            let b1 = l1 * pt.iw1 * inv_wi
+            let b2 = l2 * pt.iw2 * inv_wi
 
             let wp = v0.world.scale(b0).add(v1.world.scale(b1)).add(v2.world.scale(b2))
             let np = v0.normal.scale(b0).add(v1.normal.scale(b1)).add(v2.normal.scale(b2))
@@ -506,40 +609,82 @@ priv fn rasterize_tri(
                 v0.color[3] * b0 + v1.color[3] * b1 + v2.color[3] * b2,
             ]
             let (keep, rgba) = shade_fragment(
-                scene, atlas, ibl, ibl_intensity, srgb_lut, mat, config, eye, wp, np, tp, has_tangent, flip_winding,
-                uv0, uv1, col, is_back, dpdx, dpdy, duvdx, duvdy,
+                scene, atlas, ibl, ibl_intensity, srgb_lut, mat, config, eye, wp, np, tp, pt.has_tangent, pt.flip_winding,
+                uv0, uv1, col, pt.is_back, pt.dpdx, pt.dpdy, pt.duvdx, pt.duvdy,
             )
             if !keep { continue }
             let pi = di * 4
             if write_depth {
-                fb.depth[di] = z
-                fb.pixels[pi] = rgba[0]
-                fb.pixels[pi + 1] = rgba[1]
-                fb.pixels[pi + 2] = rgba[2]
-                fb.pixels[pi + 3] = rgba[3]
+                depth[di] = z
+                pixels[pi] = rgba[0]
+                pixels[pi + 1] = rgba[1]
+                pixels[pi + 2] = rgba[2]
+                pixels[pi + 3] = rgba[3]
             } else {
                 // Linear-space Porter-Duff source-over composite with proper rounding
                 let sa = rgba[3].to_f32() / 255.0
-                let da = fb.pixels[pi + 3].to_f32() / 255.0
+                let da = pixels[pi + 3].to_f32() / 255.0
                 let out_a = sa + da * (1.0 - sa)
                 if out_a > 1.0e-5 {
                     let sr = srgb_lut[rgba[0].to_u64()]
                     let sg = srgb_lut[rgba[1].to_u64()]
                     let sb = srgb_lut[rgba[2].to_u64()]
-                    let dr = srgb_lut[fb.pixels[pi].to_u64()]
-                    let dg = srgb_lut[fb.pixels[pi + 1].to_u64()]
-                    let db = srgb_lut[fb.pixels[pi + 2].to_u64()]
+                    let dr = srgb_lut[pixels[pi].to_u64()]
+                    let dg = srgb_lut[pixels[pi + 1].to_u64()]
+                    let db = srgb_lut[pixels[pi + 2].to_u64()]
                     let oma = da * (1.0 - sa)
                     let inv_oa = 1.0 / out_a
-                    fb.pixels[pi] = to_u8_color(linear_to_srgb((sr * sa + dr * oma) * inv_oa))
-                    fb.pixels[pi + 1] = to_u8_color(linear_to_srgb((sg * sa + dg * oma) * inv_oa))
-                    fb.pixels[pi + 2] = to_u8_color(linear_to_srgb((sb * sa + db * oma) * inv_oa))
-                    fb.pixels[pi + 3] = to_u8_color(out_a)
+                    pixels[pi] = to_u8_color(linear_to_srgb((sr * sa + dr * oma) * inv_oa))
+                    pixels[pi + 1] = to_u8_color(linear_to_srgb((sg * sa + dg * oma) * inv_oa))
+                    pixels[pi + 2] = to_u8_color(linear_to_srgb((sb * sa + db * oma) * inv_oa))
+                    pixels[pi + 3] = to_u8_color(out_a)
                 }
             }
         }
     }
-    true
+}
+
+priv fn rasterize_tri(
+    mut fb: Framebuffer,
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
+    srgb_lut: [f32],
+    mat: LoadedMat,
+    config: RenderConfig,
+    eye: math.Vec3,
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+    has_tangent: bool,
+    flip_winding: bool,
+    write_depth: bool,
+) -> bool {
+    match prepare_tri(fb.w, fb.h, mat, .None, v0, v1, v2, has_tangent, flip_winding) {
+        .Some(pt) => {
+            rasterize_prepared_band(
+                mut fb.pixels.view_of_mut(),
+                mut fb.depth.view_of_mut(),
+                fb.w.to_u64(),
+                0,
+                fb.h.to_i64(),
+                0,
+                scene,
+                atlas,
+                ibl,
+                ibl_intensity,
+                srgb_lut,
+                mat,
+                config,
+                eye,
+                pt,
+                write_depth,
+            )
+            true
+        },
+        .None => false,
+    }
 }
 
 priv fn transform_vertex(
@@ -549,18 +694,24 @@ priv fn transform_vertex(
     nmat: math.Mat3,
     vp: math.Mat4,
     joint_mats: [math.Mat4],
+    morph_w: [f32],
     is_skinned: bool,
 ) -> Vertex {
-    let p_local = math.Vec3.new(prim.positions[vi][0], prim.positions[vi][1], prim.positions[vi][2])
-    let n_local = if vi < prim.normals.len() {
+    let p_base = math.Vec3.new(prim.positions[vi][0], prim.positions[vi][1], prim.positions[vi][2])
+    let n_base = if vi < prim.normals.len() {
         math.Vec3.new(prim.normals[vi][0], prim.normals[vi][1], prim.normals[vi][2])
     } else {
         math.Vec3.Y
     }
-    let t_local = if vi < prim.tangents.len() {
+    let t_base = if vi < prim.tangents.len() {
         math.Vec4.new(prim.tangents[vi][0], prim.tangents[vi][1], prim.tangents[vi][2], prim.tangents[vi][3])
     } else {
         math.Vec4.ZERO
+    }
+    let (p_local, n_local, t_local) = if prim.morph_targets.len() > 0 && morph_w.len() > 0 {
+        apply_morph_deltas(prim, vi, morph_w, p_base, n_base, t_base)
+    } else {
+        (p_base, n_base, t_base)
     }
     let world_p: math.Vec3 = math.Vec3.ZERO
     let world_n: math.Vec3 = n_local
@@ -610,6 +761,28 @@ priv fn valid_camera(cam: Camera) -> bool {
     true
 }
 
+priv fn sort_blend_tris(mut blends: Vec<BlendTri>) {
+    if blends.len() > 1 {
+        blends.sort_by({ a: BlendTri, b: BlendTri =>
+            let af = std.f32.is_finite(a.sort_z)
+            let bf = std.f32.is_finite(b.sort_z)
+            if !af && !bf {
+                std.Ordering.Equal
+            } else if !af {
+                std.Ordering.Greater
+            } else if !bf {
+                std.Ordering.Less
+            } else if a.sort_z > b.sort_z {
+                std.Ordering.Less
+            } else if a.sort_z < b.sort_z {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        })
+    }
+}
+
 pub fn render_scene(scene: LoadedScene, cam: Camera, config: RenderConfig, mut fb: Framebuffer) {
     render_scene_with_atlas(scene, scene.tex_atlas.view_of(), cam, config, mut fb)
 }
@@ -648,6 +821,7 @@ pub fn render_scene_with_atlas_ibl(
     let proj = math.Mat4.perspective_rh_zo(cam.yfov, aspect, cam.znear, cam.zfar)
     let vp = proj.mul(view)
     let (worlds, vis) = evaluate_world_matrices_and_vis(scene, config.anim_index, config.time_sec)
+    let morph_ws = evaluate_morph_weights(scene, config.anim_index, config.time_sec)
     let clip_eps = std.f32.max(cam.znear * 0.1, 1.0e-4)
 
     let drawn: u64 = 0
@@ -674,6 +848,7 @@ pub fn render_scene_with_atlas_ibl(
             .Some(si) => evaluate_joint_matrices(scene, worlds.view_of(), si),
             .None => [],
         }
+        let morph_w = morph_ws[ni].view_of()
 
         for prim in scene.meshes[mi].prims {
             let mat = match prim.material {
@@ -685,7 +860,7 @@ pub fn render_scene_with_atlas_ibl(
             let np = prim.positions.len()
             let verts: Vec<Vertex> = Vec.with_capacity<Vertex>(np)
             for vi in 0..np {
-                verts.push(transform_vertex(prim, vi, wm, nmat, vp, joint_mats.view_of(), is_skinned))
+                verts.push(transform_vertex(prim, vi, wm, nmat, vp, joint_mats.view_of(), morph_w, is_skinned))
             }
             let ntri = prim.indices.len() / 3
             for ti in 0..ntri {
@@ -699,7 +874,6 @@ pub fn render_scene_with_atlas_ibl(
                 let a = verts[i0]
                 let b = verts[i1]
                 let c = verts[i2]
-                // Fast path: unclipped triangles skip Sutherland-Hodgman completely (0 alloc)
                 let all_in = a.clip.z >= 0.0 && b.clip.z >= 0.0 && c.clip.z >= 0.0 &&
                              a.clip.w >= clip_eps && b.clip.w >= clip_eps && c.clip.w >= clip_eps
                 if all_in {
@@ -762,26 +936,7 @@ pub fn render_scene_with_atlas_ibl(
         }
     }
 
-    // Back-to-front NaN-safe sort for alpha-blended triangles
-    if blends.len() > 1 {
-        blends.sort_by({ a: BlendTri, b: BlendTri =>
-            let af = std.f32.is_finite(a.sort_z)
-            let bf = std.f32.is_finite(b.sort_z)
-            if !af && !bf {
-                std.Ordering.Equal
-            } else if !af {
-                std.Ordering.Greater
-            } else if !bf {
-                std.Ordering.Less
-            } else if a.sort_z > b.sort_z {
-                std.Ordering.Less
-            } else if a.sort_z < b.sort_z {
-                std.Ordering.Greater
-            } else {
-                std.Ordering.Equal
-            }
-        })
-    }
+    sort_blend_tris(mut blends)
     for bt in blends {
         let bmat = match bt.mat_idx {
             .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
@@ -804,4 +959,339 @@ pub fn render_scene_with_atlas_ibl(
         anim_count: scene.anims.len(),
         anim_duration: scene.anim_duration,
     }
+}
+
+priv fn fill_and_draw_band(
+    mut band: BandBuf,
+    stride_w: u64,
+    bg: [u8; 4],
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    eff_ibl_intensity: f32,
+    srgb_lut: [f32],
+    fallback_mat: LoadedMat,
+    config: RenderConfig,
+    eye: math.Vec3,
+    opaque_tris: [PreparedTri],
+    blend_tris: [PreparedTri],
+) {
+    let by0 = band.y_start.to_i64()
+    let by1 = band.y_end.to_i64()
+    let npix = band.depth.len()
+    for i in 0..npix {
+        let base = i * 4
+        band.pixels[base] = bg[0]
+        band.pixels[base + 1] = bg[1]
+        band.pixels[base + 2] = bg[2]
+        band.pixels[base + 3] = bg[3]
+    }
+    let px_view = band.pixels.view_of_mut()
+    let dp_view = band.depth.view_of_mut()
+    for ti in band.opaque_idxs {
+        let pt = opaque_tris[ti.to_u64()]
+        let mat = match pt.mat_idx {
+            .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { fallback_mat },
+            .None => fallback_mat,
+        }
+        rasterize_prepared_band(
+            mut px_view,
+            mut dp_view,
+            stride_w,
+            by0,
+            by1,
+            by0,
+            scene,
+            atlas,
+            ibl,
+            eff_ibl_intensity,
+            srgb_lut,
+            mat,
+            config,
+            eye,
+            pt,
+            true,
+        )
+    }
+    for ti in band.blend_idxs {
+        let pt = blend_tris[ti.to_u64()]
+        let bmat = match pt.mat_idx {
+            .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { fallback_mat },
+            .None => fallback_mat,
+        }
+        rasterize_prepared_band(
+            mut px_view,
+            mut dp_view,
+            stride_w,
+            by0,
+            by1,
+            by0,
+            scene,
+            atlas,
+            ibl,
+            eff_ibl_intensity,
+            srgb_lut,
+            bmat,
+            config,
+            eye,
+            pt,
+            false,
+        )
+    }
+}
+
+priv fn render_scene_with_atlas_ibl_bands(
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
+    cam: Camera,
+    config: RenderConfig,
+    band_h_in: u32,
+    mut fb: Framebuffer,
+) needs { std.tasks.Tasks } {
+    let eff_ibl_intensity = if std.f32.is_finite(ibl_intensity) { std.f32.max(ibl_intensity, 0.0) } else { 1.0 }
+    if !valid_camera(cam) || fb.w == 0 || fb.h == 0 {
+        fb.clear(config.bg_rgba)
+        fb.stats = RenderStats {
+            mesh_count: scene.meshes.len(),
+            tri_count: scene.tri_count,
+            drawn_tris: 0,
+            culled_tris: 0,
+            tex_count: scene.tex_decoded,
+            tex_skipped: scene.tex_skipped,
+            anim_count: scene.anims.len(),
+            anim_duration: scene.anim_duration,
+        }
+        return
+    }
+    let srgb_lut = new_srgb_lut()
+    let aspect = fb.w.to_f32() / fb.h.to_f32()
+    let view = math.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+    let proj = math.Mat4.perspective_rh_zo(cam.yfov, aspect, cam.znear, cam.zfar)
+    let vp = proj.mul(view)
+    let (worlds, vis) = evaluate_world_matrices_and_vis(scene, config.anim_index, config.time_sec)
+    let morph_ws = evaluate_morph_weights(scene, config.anim_index, config.time_sec)
+    let clip_eps = std.f32.max(cam.znear * 0.1, 1.0e-4)
+
+    let drawn: u64 = 0
+    let culled: u64 = 0
+    let opaque_tris: Vec<PreparedTri> = []
+    let blends: Vec<BlendTri> = []
+
+    for ni in 0..scene.nodes.len() {
+        if !vis[ni] { continue }
+        let node = scene.nodes[ni]
+        let mi = match node.mesh {
+            .Some(m) => m,
+            .None => continue,
+        }
+        if mi >= scene.meshes.len() { continue }
+        let wm = worlds[ni]
+        let m3 = math.Mat3.from_mat4(wm)
+        let nmat = match m3.try_inverse() {
+            .Some(inv) => inv.transpose(),
+            .None => m3,
+        }
+        let is_skinned = node.skin is .Some(_)
+        let flip_winding = if is_skinned { false } else { m3.determinant() < 0.0 }
+        let joint_mats: Vec<math.Mat4> = match node.skin {
+            .Some(si) => evaluate_joint_matrices(scene, worlds.view_of(), si),
+            .None => [],
+        }
+        let morph_w = morph_ws[ni].view_of()
+
+        for prim in scene.meshes[mi].prims {
+            let mat = match prim.material {
+                .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
+                .None => default_mat(),
+            }
+            let has_tangent = prim.tangents.len() == prim.positions.len() && prim.tangents.len() > 0
+            let is_blend = match mat.alpha_mode { .Blend => true, _ => false }
+            let np = prim.positions.len()
+            let verts: Vec<Vertex> = Vec.with_capacity<Vertex>(np)
+            for vi in 0..np {
+                verts.push(transform_vertex(prim, vi, wm, nmat, vp, joint_mats.view_of(), morph_w, is_skinned))
+            }
+            let ntri = prim.indices.len() / 3
+            for ti in 0..ntri {
+                let i0 = prim.indices[ti * 3].to_u64()
+                let i1 = prim.indices[ti * 3 + 1].to_u64()
+                let i2 = prim.indices[ti * 3 + 2].to_u64()
+                if i0 >= np || i1 >= np || i2 >= np {
+                    culled = culled + 1
+                    continue
+                }
+                let a = verts[i0]
+                let b = verts[i1]
+                let c = verts[i2]
+                let all_in = a.clip.z >= 0.0 && b.clip.z >= 0.0 && c.clip.z >= 0.0 &&
+                             a.clip.w >= clip_eps && b.clip.w >= clip_eps && c.clip.w >= clip_eps
+                if all_in {
+                    if is_blend {
+                        let cz = (a.clip.w + b.clip.w + c.clip.w) / 3.0
+                        blends.push(BlendTri { sort_z: cz, v0: a.clone(), v1: b.clone(), v2: c.clone(), mat_idx: prim.material, has_tangent, flip_winding })
+                    } else {
+                        match prepare_tri(fb.w, fb.h, mat, prim.material, a, b, c, has_tangent, flip_winding) {
+                            .Some(pt) => { opaque_tris.push(pt); drawn = drawn + 1 },
+                            .None => { culled = culled + 1 },
+                        }
+                    }
+                    continue
+                }
+                let all_out_z = a.clip.z < 0.0 && b.clip.z < 0.0 && c.clip.z < 0.0
+                let all_out_w = a.clip.w < clip_eps && b.clip.w < clip_eps && c.clip.w < clip_eps
+                if all_out_z || all_out_w {
+                    culled = culled + 1
+                    continue
+                }
+                let clipped = clip_near(a, b, c, clip_eps)
+                if clipped.len() < 3 {
+                    culled = culled + 1
+                    continue
+                }
+                let tris = clipped.len() - 2
+                for k in 0..tris {
+                    let cv0 = clipped[0]
+                    let cv1 = clipped[k + 1]
+                    let cv2 = clipped[k + 2]
+                    if is_blend {
+                        let cz = (cv0.clip.w + cv1.clip.w + cv2.clip.w) / 3.0
+                        blends.push(BlendTri { sort_z: cz, v0: cv0.clone(), v1: cv1.clone(), v2: cv2.clone(), mat_idx: prim.material, has_tangent, flip_winding })
+                    } else {
+                        match prepare_tri(fb.w, fb.h, mat, prim.material, cv0, cv1, cv2, has_tangent, flip_winding) {
+                            .Some(pt) => { opaque_tris.push(pt); drawn = drawn + 1 },
+                            .None => { culled = culled + 1 },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sort_blend_tris(mut blends)
+    let blend_tris: Vec<PreparedTri> = Vec.with_capacity<PreparedTri>(blends.len())
+    for bt in blends {
+        let bmat = match bt.mat_idx {
+            .Some(mat_i) => if mat_i < scene.materials.len() { scene.materials[mat_i] } else { default_mat() },
+            .None => default_mat(),
+        }
+        match prepare_tri(fb.w, fb.h, bmat, bt.mat_idx, bt.v0, bt.v1, bt.v2, bt.has_tangent, bt.flip_winding) {
+            .Some(pt) => { blend_tris.push(pt); drawn = drawn + 1 },
+            .None => { culled = culled + 1 },
+        }
+    }
+
+    // Build disjoint horizontal scanline bands (no Mutex, zero shared mutable state)
+    let band_h = std.num.max<u32>(1, band_h_in)
+    let num_bands = ((fb.h - 1) / band_h + 1).to_u64()
+    let stride_w = fb.w.to_u64()
+    let bands: Vec<BandBuf> = Vec.with_capacity<BandBuf>(num_bands)
+    let y_cur: u32 = 0
+    while y_cur < fb.h {
+        let y_end = std.num.min<u32>(fb.h, y_cur + band_h)
+        let rows = (y_end - y_cur).to_u64()
+        let npix = rows * stride_w
+        bands.push(BandBuf {
+            y_start: y_cur,
+            y_end,
+            pixels: std.bytes.Bytes.zeroed(npix * 4).into_vec(),
+            depth: Vec.filled<f32>(npix, 1.0),
+            opaque_idxs: [],
+            blend_idxs: [],
+        })
+        y_cur = y_end
+    }
+
+    // Bin triangle indices once in submission order so each band touches only
+    // triangles overlapping `[y_start, y_end)` (eliminates O(bands * tris) cache thrashing).
+    let bh_i64 = band_h.to_i64()
+    let max_b = num_bands - 1
+    for ti in 0..opaque_tris.len() {
+        let b0 = std.num.min<u64>(std.num.max<i64>(opaque_tris[ti].y0 / bh_i64, 0).to_u64(), max_b)
+        let b1 = std.num.min<u64>(std.num.max<i64>(opaque_tris[ti].y1 / bh_i64, 0).to_u64(), max_b)
+        let idx_u32 = ti.to_u32()
+        for b in b0..(b1 + 1) {
+            bands[b].opaque_idxs.push(idx_u32)
+        }
+    }
+    for ti in 0..blend_tris.len() {
+        let b0 = std.num.min<u64>(std.num.max<i64>(blend_tris[ti].y0 / bh_i64, 0).to_u64(), max_b)
+        let b1 = std.num.min<u64>(std.num.max<i64>(blend_tris[ti].y1 / bh_i64, 0).to_u64(), max_b)
+        let idx_u32 = ti.to_u32()
+        for b in b0..(b1 + 1) {
+            bands[b].blend_idxs.push(idx_u32)
+        }
+    }
+
+    let bg = config.bg_rgba
+    let eye = cam.eye
+    let fallback_mat = default_mat()
+    std.tasks.par_for_chunks_mut(mut bands.view_of_mut(), 1u64, { _, mut chunk =>
+        fill_and_draw_band(
+            mut chunk[0],
+            stride_w,
+            bg,
+            scene,
+            atlas,
+            ibl,
+            eff_ibl_intensity,
+            srgb_lut.view_of(),
+            fallback_mat,
+            config,
+            eye,
+            opaque_tris.view_of(),
+            blend_tris.view_of(),
+        )
+    })
+
+    // Gather disjoint bands back into `fb`
+    let dst_px = fb.pixels.view_of_mut()
+    let dst_dp = fb.depth.view_of_mut()
+    for band in bands {
+        let base_pix = band.y_start.to_u64() * stride_w
+        let npix = band.depth.len()
+        for i in 0..npix {
+            dst_dp[base_pix + i] = band.depth[i]
+            let si = i * 4
+            let di = (base_pix + i) * 4
+            dst_px[di] = band.pixels[si]
+            dst_px[di + 1] = band.pixels[si + 1]
+            dst_px[di + 2] = band.pixels[si + 2]
+            dst_px[di + 3] = band.pixels[si + 3]
+        }
+    }
+
+    fb.stats = RenderStats {
+        mesh_count: scene.meshes.len(),
+        tri_count: scene.tri_count,
+        drawn_tris: drawn,
+        culled_tris: culled,
+        tex_count: scene.tex_decoded,
+        tex_skipped: scene.tex_skipped,
+        anim_count: scene.anims.len(),
+        anim_duration: scene.anim_duration,
+    }
+}
+
+/// Parallel scanline-band CPU PBR rasterizer (`caps: []`, zero `Mutex`, zero shared mutable state).
+/// Uses `std.tasks.par_for_chunks_mut` across disjoint horizontal framebuffer + z-buffer bands,
+/// producing bit-exact output matching `render_scene_with_atlas_ibl`.
+/// Falls back inline with zero band overhead when `Tasks.width() <= 1` (including `wasm32`).
+pub fn render_scene_with_atlas_ibl_par(
+    scene: LoadedScene,
+    atlas: [u8],
+    ibl: Option<IblEnv>,
+    ibl_intensity: f32,
+    cam: Camera,
+    config: RenderConfig,
+    mut fb: Framebuffer,
+) needs { std.tasks.Tasks } {
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || fb.h < 16 {
+        render_scene_with_atlas_ibl(scene, atlas, ibl, ibl_intensity, cam, config, mut fb)
+        return
+    }
+    let band_h = std.num.max<u32>(4, fb.h / (workers.to_u32() * 4))
+    render_scene_with_atlas_ibl_bands(scene, atlas, ibl, ibl_intensity, cam, config, band_h, mut fb)
 }

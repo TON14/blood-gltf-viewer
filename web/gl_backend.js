@@ -1,13 +1,14 @@
 "use strict";
 
 // Thin, zero-dependency WebGL2 GPU rendering backend for blood-gltf-viewer.
-// Parses BSVN v1 (geometry/materials/samplers/textures) and BIBL v1 (SH9 + GGX cubemap)
+// Parses BSVN v1/v2 (geometry/morphs/materials/samplers/textures) and BIBL v1 (SH9 + GGX cubemap)
 // for GPU upload only; all parsing, decompression, IBL baking, animation, skinning,
 // and node visibility math stay in pure Blood (`gltf_web_viewer.wasm`).
 
 (function () {
   const BSVN_MAGIC = 0x4E565342; // "BSVN" LE
-  const BSVN_VERSION = 1;
+  const BSVN_VERSION_V1 = 1;
+  const BSVN_VERSION = 2;
   const BIBL_MAGIC = 0x4C424942; // "BIBL" LE
   const BIBL_VERSION = 1;
   const BIBL_HEADER_BYTES = 16 + 27 * 4; // 124
@@ -16,6 +17,8 @@
   const MAX_IBL_MIPS = 16;
   const JOINT_TEX_MATS_PER_ROW = 64;
   const JOINT_TEX_WIDTH = JOINT_TEX_MATS_PER_ROW * 4; // 256 RGBA32F texels/row
+  const MORPH_TEX_WIDTH = 1024;
+  const MAX_MORPH_TARGETS = 32;
 
   const GL_REPEAT = 10497;
   const GL_CLAMP_TO_EDGE = 33071;
@@ -40,6 +43,12 @@ uniform int u_isSkinned;
 uniform int u_jointOffset;
 uniform int u_jointCount;
 uniform highp sampler2D u_jointTex;
+uniform int u_morphCount;
+uniform int u_morphVertCount;
+uniform int u_morphHasNrm;
+uniform int u_morphHasTan;
+uniform float u_morphWeights[${MAX_MORPH_TARGETS}];
+uniform highp sampler2D u_morphTex;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
@@ -111,21 +120,49 @@ mat4 computeSkinMatrix(uvec4 joints, vec4 weights) {
   return sm;
 }
 
+vec3 fetchMorphDelta(int slot, int vid) {
+  int idx = slot + vid;
+  int x = idx & ${MORPH_TEX_WIDTH - 1};
+  int y = idx >> 10;
+  return texelFetch(u_morphTex, ivec2(x, y), 0).xyz;
+}
+
 void main() {
+  vec3 localPos = a_pos;
+  vec3 localNrm = a_nrm;
+  vec3 localTan = a_tan.xyz;
+  if (u_morphCount > 0 && u_morphVertCount > 0 && gl_VertexID < u_morphVertCount) {
+    int slotStride = 1 + u_morphHasNrm + u_morphHasTan;
+    for (int ti = 0; ti < ${MAX_MORPH_TARGETS}; ++ti) {
+      if (ti >= u_morphCount) break;
+      float w = u_morphWeights[ti];
+      if (w == 0.0 || isnan(w) || isinf(w)) continue;
+      int baseSlot = ti * slotStride * u_morphVertCount;
+      localPos += fetchMorphDelta(baseSlot, gl_VertexID) * w;
+      int nextOff = u_morphVertCount;
+      if (u_morphHasNrm != 0) {
+        localNrm += fetchMorphDelta(baseSlot + nextOff, gl_VertexID) * w;
+        nextOff += u_morphVertCount;
+      }
+      if (u_morphHasTan != 0) {
+        localTan += fetchMorphDelta(baseSlot + nextOff, gl_VertexID) * w;
+      }
+    }
+  }
   vec4 wp4;
   vec3 wn;
   vec3 wt;
   if (u_isSkinned != 0 && u_jointCount > 0) {
     mat4 sm = computeSkinMatrix(a_joints, a_weights);
-    wp4 = sm * vec4(a_pos, 1.0);
+    wp4 = sm * vec4(localPos, 1.0);
     mat3 sm3 = mat3(sm);
-    wn = inverseTranspose3(sm3) * a_nrm;
-    wt = sm3 * a_tan.xyz;
+    wn = inverseTranspose3(sm3) * localNrm;
+    wt = sm3 * localTan;
   } else {
-    wp4 = u_model * vec4(a_pos, 1.0);
+    wp4 = u_model * vec4(localPos, 1.0);
     mat3 m3 = mat3(u_model);
-    wn = inverseTranspose3(m3) * a_nrm;
-    wt = m3 * a_tan.xyz;
+    wn = inverseTranspose3(m3) * localNrm;
+    wt = m3 * localTan;
   }
   v_worldPos = wp4.xyz;
   v_normal = wn;
@@ -191,6 +228,7 @@ uniform int u_emTexCoord;
 uniform mat3 u_emTransform;
 
 uniform int u_hasIbl;
+uniform int u_studioLightsWithIbl;
 uniform float u_iblIntensity;
 uniform int u_iblMipCount;
 uniform vec3 u_sh9[9];
@@ -389,27 +427,29 @@ void main() {
   vec3 l2 = normalize(vec3(-0.55, 0.25, -0.65));
   vec3 col = vec3(0.0);
 
-  for (int li = 0; li < 2; ++li) {
-    vec3 l = (li == 0) ? l1 : l2;
-    vec3 rad = (li == 0) ? vec3(2.6, 2.55, 2.45) : vec3(0.85, 0.90, 1.05);
-    float nDotL = max(dot(n, l), 0.0);
-    if (nDotL > 0.0) {
-      vec3 hv = v + l;
-      float hl = length(hv);
-      vec3 h = (hl > 1.0e-6) ? (hv / hl) : n;
-      float nDotH = max(dot(n, h), 0.0);
-      float vDotH = max(dot(v, h), 0.0);
-      float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
-      float dGgx = a2 / max(PI * denom * denom, 1.0e-6);
-      float gv = nDotV / (nDotV * (1.0 - kG) + kG);
-      float gl = nDotL / (nDotL * (1.0 - kG) + kG);
-      float gTerm = gv * gl;
-      float om = 1.0 - vDotH;
-      float fres = om * om * om * om * om;
-      vec3 f = f0 + (1.0 - f0) * fres;
-      float specScale = (dGgx * gTerm) / max(4.0 * nDotV * nDotL, 0.001);
-      vec3 kd = (1.0 - f) * diff * INV_PI;
-      col += (kd + f * specScale) * rad * nDotL;
+  if (u_hasIbl == 0 || u_studioLightsWithIbl != 0) {
+    for (int li = 0; li < 2; ++li) {
+      vec3 l = (li == 0) ? l1 : l2;
+      vec3 rad = (li == 0) ? vec3(2.6, 2.55, 2.45) : vec3(0.85, 0.90, 1.05);
+      float nDotL = max(dot(n, l), 0.0);
+      if (nDotL > 0.0) {
+        vec3 hv = v + l;
+        float hl = length(hv);
+        vec3 h = (hl > 1.0e-6) ? (hv / hl) : n;
+        float nDotH = max(dot(n, h), 0.0);
+        float vDotH = max(dot(v, h), 0.0);
+        float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+        float dGgx = a2 / max(PI * denom * denom, 1.0e-6);
+        float gv = nDotV / (nDotV * (1.0 - kG) + kG);
+        float gl = nDotL / (nDotL * (1.0 - kG) + kG);
+        float gTerm = gv * gl;
+        float om = 1.0 - vDotH;
+        float fres = om * om * om * om * om;
+        vec3 f = f0 + (1.0 - f0) * fres;
+        float specScale = (dGgx * gTerm) / max(4.0 * nDotV * nDotL, 0.001);
+        vec3 kd = (1.0 - f) * diff * INV_PI;
+        col += (kd + f * specScale) * rad * nDotL;
+      }
     }
   }
 
@@ -598,7 +638,9 @@ void main() {
   function parseBsvn(bytes) {
     const r = makeReader(bytes);
     if (r.u32() !== BSVN_MAGIC) throw new Error("invalid BSVN magic");
-    if (r.u32() !== BSVN_VERSION) throw new Error("unsupported BSVN version");
+    const ver = r.u32();
+    if (ver !== BSVN_VERSION_V1 && ver !== BSVN_VERSION) throw new Error("unsupported BSVN version");
+    const isV2 = ver >= BSVN_VERSION;
     r.bool(); // has_bounds
     r.skip(24); // bounds_lo + bounds_hi
     r.skip(24); // tri_count + tex_decoded + tex_skipped
@@ -607,7 +649,7 @@ void main() {
     const nr = r.count(8);
     r.skip(nr * 8);
 
-    const nn = r.count(52);
+    const nn = r.count(isV2 ? 60 : 52);
     const nodes = new Array(nn);
     for (let i = 0; i < nn; i++) {
       const mesh = r.optU64();
@@ -617,13 +659,16 @@ void main() {
       r.skip(nc * 8);
       r.skip(12 + 16 + 12); // T + R + S
       if (r.bool()) r.skip(64); // matrix
-      nodes[i] = { mesh, skin, visible };
+      const nodeWeights = isV2 ? r.copyF32(r.count(4)) : new Float32Array(0);
+      nodes[i] = { mesh, skin, visible, weights: nodeWeights };
     }
 
-    const nm = r.count(8);
+    const nm = r.count(isV2 ? 16 : 8);
     const meshes = new Array(nm);
+    const meshWeights = new Array(nm);
     for (let mi = 0; mi < nm; mi++) {
-      const np = r.count(73);
+      meshWeights[mi] = isV2 ? r.copyF32(r.count(4)) : new Float32Array(0);
+      const np = r.count(isV2 ? 81 : 73);
       const prims = new Array(np);
       for (let pi = 0; pi < np; pi++) {
         const material = r.optU64();
@@ -645,6 +690,22 @@ void main() {
         const weights = r.copyF32(nwgt * 4);
         const nidx = r.count(4);
         const indices = r.copyU32(nidx);
+        const morphTargets = [];
+        if (isV2) {
+          const nmt = r.count(24);
+          for (let ti = 0; ti < nmt; ti++) {
+            const npd = r.count(12);
+            const posDeltas = r.copyF32(npd * 3);
+            const nnd = r.count(12);
+            const nrmDeltas = r.copyF32(nnd * 3);
+            const ntd = r.count(12);
+            const tanDeltas = r.copyF32(ntd * 3);
+            if ((npd > 0 && npd !== npos) || (nnd > 0 && nnd !== npos) || (ntd > 0 && ntd !== npos)) {
+              throw new Error("BSVN morph target delta length mismatch");
+            }
+            morphTargets.push({ posDeltas, nrmDeltas, tanDeltas });
+          }
+        }
 
         // Precompute local center for BLEND back-to-front draw sorting
         let loX = Infinity, loY = Infinity, loZ = Infinity;
@@ -675,6 +736,7 @@ void main() {
           joints,
           weights,
           indices,
+          morphTargets,
           center,
         };
       }
@@ -696,7 +758,7 @@ void main() {
     const na = r.count(12);
     for (let ai = 0; ai < na; ai++) {
       r.skip(4); // dur
-      const nch = r.count(34);
+      const nch = r.count(isV2 ? 42 : 34);
       for (let ci = 0; ci < nch; ci++) {
         r.skip(8); // target_node
         const pk = r.u8();
@@ -705,6 +767,9 @@ void main() {
         const nt = r.count(4); r.skip(nt * 4);
         const nv3 = r.count(12); r.skip(nv3 * 12);
         const nq = r.count(16); r.skip(nq * 16);
+        if (isV2) {
+          const nw = r.count(4); r.skip(nw * 4);
+        }
       }
     }
 
@@ -777,6 +842,7 @@ void main() {
     return {
       nodes,
       meshes,
+      meshWeights,
       skins,
       totalJoints,
       animCount: na,
@@ -974,6 +1040,7 @@ void main() {
     let canLinearFbo = false;
     let whiteTex = null;
     let whiteCubeTex = null;
+    let zeroMorphTex = null;
     let defaultSampler = null;
     let anisoExt = null;
     let floatLinearExt = null;
@@ -993,6 +1060,7 @@ void main() {
     const projMat = new Float32Array(16);
     const vpMat = new Float32Array(16);
     const modelMat = new Float32Array(16);
+    const morphWeightsBuf = new Float32Array(MAX_MORPH_TARGETS);
     const keyDir = new Float32Array([0.45, 0.75, 0.50]);
     const keyLen = Math.hypot(keyDir[0], keyDir[1], keyDir[2]);
     keyDir[0] /= keyLen; keyDir[1] /= keyLen; keyDir[2] /= keyLen;
@@ -1069,6 +1137,7 @@ void main() {
       prog = linkProgram(gl, VERT_SRC, FRAG_SRC);
       const names = [
         "u_vp", "u_model", "u_isSkinned", "u_jointOffset", "u_jointCount", "u_jointTex",
+        "u_morphCount", "u_morphVertCount", "u_morphHasNrm", "u_morphHasTan", "u_morphWeights", "u_morphTex",
         "u_eye", "u_unlitMode", "u_keyLightDir", "u_ambientStrength",
         "u_baseColorFactor", "u_metallicFactor", "u_roughnessFactor", "u_emissiveFactor",
         "u_alphaMode", "u_alphaCutoff", "u_matUnlit", "u_hasTangent", "u_flipWinding",
@@ -1077,7 +1146,7 @@ void main() {
         "u_nrmTex", "u_hasNrmTex", "u_nrmTexCoord", "u_nrmTransform", "u_nrmScale",
         "u_occTex", "u_hasOccTex", "u_occTexCoord", "u_occTransform", "u_occStrength",
         "u_emTex", "u_hasEmTex", "u_emTexCoord", "u_emTransform",
-        "u_hasIbl", "u_iblIntensity", "u_iblMipCount", "u_sh9", "u_iblCube",
+        "u_hasIbl", "u_studioLightsWithIbl", "u_iblIntensity", "u_iblMipCount", "u_sh9", "u_iblCube",
         "u_linearOut",
       ];
       u = {};
@@ -1131,6 +1200,17 @@ void main() {
 
       // 1x1 dummy RGBA32F joint texture so unit 6 is always complete
       ensureJointTexRows(1);
+
+      // 1x1 dummy RGBA32F morph delta texture so unit 7 is always complete
+      zeroMorphTex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, zeroMorphTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array(4));
+      gl.activeTexture(gl.TEXTURE0);
     }
 
     function ensureJointTexRows(rows) {
@@ -1173,6 +1253,7 @@ void main() {
       for (const b of sc.buffers) gl.deleteBuffer(b);
       for (const v of sc.vaos) gl.deleteVertexArray(v);
       for (const t of sc.imageTexs) { if (t) gl.deleteTexture(t); }
+      for (const mt of sc.morphTexs) { if (mt) gl.deleteTexture(mt); }
       for (const s of sc.samplers) { if (s) gl.deleteSampler(s); }
     }
 
@@ -1203,6 +1284,7 @@ void main() {
       const parsed = parseBsvn(bsvnBytes);
       const buffers = [];
       const vaos = [];
+      const morphTexs = [];
       const imageTexs = new Array(parsed.images.length).fill(null);
       const samplers = new Array(parsed.textures.length).fill(null);
       const fallbackMat = defaultMaterial();
@@ -1346,13 +1428,69 @@ void main() {
             const mat = (p.material !== null && Number.isFinite(p.material) && p.material < parsed.materials.length)
               ? parsed.materials[p.material]
               : fallbackMat;
+            let morphTex = null;
+            let morphCount = 0;
+            let morphHasNrm = 0;
+            let morphHasTan = 0;
+            if (p.morphTargets && p.morphTargets.length > 0 && p.npos > 0) {
+              morphCount = Math.min(p.morphTargets.length, MAX_MORPH_TARGETS);
+              for (let ti = 0; ti < morphCount; ti++) {
+                if (p.morphTargets[ti].nrmDeltas.length === p.npos * 3) morphHasNrm = 1;
+                if (p.morphTargets[ti].tanDeltas.length === p.npos * 3) morphHasTan = 1;
+              }
+              const slotStride = 1 + morphHasNrm + morphHasTan;
+              const totalTexels = morphCount * slotStride * p.npos;
+              const rows = Math.ceil(totalTexels / MORPH_TEX_WIDTH);
+              if (rows > maxTexSize) {
+                throw new Error(`morph target texture exceeds GPU limit (${rows} > ${maxTexSize} rows)`);
+              }
+              const mdata = new Float32Array(rows * MORPH_TEX_WIDTH * 4);
+              const writeVec3Slot = (baseSlot, arr) => {
+                if (arr.length !== p.npos * 3) return;
+                for (let vi = 0; vi < p.npos; vi++) {
+                  const dst = (baseSlot + vi) * 4;
+                  mdata[dst + 0] = arr[vi * 3 + 0];
+                  mdata[dst + 1] = arr[vi * 3 + 1];
+                  mdata[dst + 2] = arr[vi * 3 + 2];
+                }
+              };
+              for (let ti = 0; ti < morphCount; ti++) {
+                const mt = p.morphTargets[ti];
+                const baseSlot = ti * slotStride * p.npos;
+                writeVec3Slot(baseSlot, mt.posDeltas);
+                let nextOff = p.npos;
+                if (morphHasNrm) {
+                  writeVec3Slot(baseSlot + nextOff, mt.nrmDeltas);
+                  nextOff += p.npos;
+                }
+                if (morphHasTan) {
+                  writeVec3Slot(baseSlot + nextOff, mt.tanDeltas);
+                }
+              }
+              morphTex = gl.createTexture();
+              morphTexs.push(morphTex);
+              gl.activeTexture(gl.TEXTURE7);
+              gl.bindTexture(gl.TEXTURE_2D, morphTex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, MORPH_TEX_WIDTH, rows, 0, gl.RGBA, gl.FLOAT, mdata);
+              gl.activeTexture(gl.TEXTURE0);
+            }
             triCount += Math.floor(p.indices.length / 3);
             gpuPrims[pi] = {
               vao,
               indexCount: p.indices.length,
+              npos: p.npos,
               mat,
               hasTangent,
               hasSkinAttrs,
+              morphTex,
+              morphCount,
+              morphHasNrm,
+              morphHasTan,
+              meshWeights: parsed.meshWeights[mi] || new Float32Array(0),
               center: p.center,
             };
           }
@@ -1385,6 +1523,7 @@ void main() {
         scene = {
           buffers,
           vaos,
+          morphTexs,
           imageTexs,
           samplers,
           textures: parsed.textures,
@@ -1411,6 +1550,7 @@ void main() {
       } catch (e) {
         for (const b of buffers) gl.deleteBuffer(b);
         for (const v of vaos) gl.deleteVertexArray(v);
+        for (const mt of morphTexs) { if (mt) gl.deleteTexture(mt); }
         for (const t of imageTexs) { if (t) gl.deleteTexture(t); }
         for (const s of samplers) { if (s) gl.deleteSampler(s); }
         throw e;
@@ -1562,6 +1702,28 @@ void main() {
       gl.uniform1i(u.u_jointOffset, useSkin ? item.skinInfo.jointOffset : 0);
       gl.uniform1i(u.u_jointCount, useSkin ? item.skinInfo.jointCount : 0);
 
+      const nodeRec = scene.nodes[ni];
+      const activeWeights = (nodeRec.weights && nodeRec.weights.length > 0) ? nodeRec.weights : prim.meshWeights;
+      const useMorph = prim.morphTex !== null && prim.morphCount > 0 && activeWeights && activeWeights.length > 0;
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, useMorph ? prim.morphTex : zeroMorphTex);
+      gl.bindSampler(7, null);
+      if (useMorph) {
+        const mc = Math.min(prim.morphCount, activeWeights.length, MAX_MORPH_TARGETS);
+        morphWeightsBuf.fill(0);
+        for (let k = 0; k < mc; k++) morphWeightsBuf[k] = activeWeights[k];
+        gl.uniform1i(u.u_morphCount, mc);
+        gl.uniform1i(u.u_morphVertCount, prim.npos);
+        gl.uniform1i(u.u_morphHasNrm, prim.morphHasNrm);
+        gl.uniform1i(u.u_morphHasTan, prim.morphHasTan);
+        gl.uniform1fv(u.u_morphWeights, morphWeightsBuf);
+      } else {
+        gl.uniform1i(u.u_morphCount, 0);
+        gl.uniform1i(u.u_morphVertCount, 0);
+        gl.uniform1i(u.u_morphHasNrm, 0);
+        gl.uniform1i(u.u_morphHasTan, 0);
+      }
+
       gl.uniform4fv(u.u_baseColorFactor, mat.baseColorFactor);
       gl.uniform1f(u.u_metallicFactor, mat.metallicFactor);
       gl.uniform1f(u.u_roughnessFactor, mat.roughnessFactor);
@@ -1637,6 +1799,8 @@ void main() {
       gl.uniform1i(u.u_emTex, 4);
       gl.uniform1i(u.u_iblCube, 5);
       gl.uniform1i(u.u_jointTex, 6);
+      gl.uniform1i(u.u_morphTex, 7);
+      gl.uniform1i(u.u_studioLightsWithIbl, params.studioLightsWithIbl ? 1 : 0);
 
       gl.activeTexture(gl.TEXTURE6);
       gl.bindTexture(gl.TEXTURE_2D, jointTex);
@@ -1740,6 +1904,7 @@ void main() {
       canLinearFbo = false;
       whiteTex = null;
       whiteCubeTex = null;
+      zeroMorphTex = null;
       defaultSampler = null;
       jointTex = null;
       jointTexRows = 0;
@@ -1777,6 +1942,7 @@ void main() {
       disposeLinearFbo();
       if (!lost) {
         if (jointTex) gl.deleteTexture(jointTex);
+        if (zeroMorphTex) gl.deleteTexture(zeroMorphTex);
         if (whiteTex) gl.deleteTexture(whiteTex);
         if (whiteCubeTex) gl.deleteTexture(whiteCubeTex);
         if (defaultSampler) gl.deleteSampler(defaultSampler);
@@ -1787,6 +1953,7 @@ void main() {
       jointTex = null;
       jointTexRows = 0;
       jointUploadBuf = null;
+      zeroMorphTex = null;
       whiteTex = null;
       whiteCubeTex = null;
       defaultSampler = null;

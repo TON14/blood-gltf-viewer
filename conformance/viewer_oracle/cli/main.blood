@@ -146,7 +146,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let dir = parent_dir(model_p)
         try {
             provide { DirLoader(dir) } {
-                gltf_render.load_gltf_with(raw.view_of(), [], limits)?
+                gltf_render.load_gltf_with_atlas_limit(raw.view_of(), [], limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
             }
         } catch {
             e => {
@@ -156,7 +156,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
     } else {
         try {
-            gltf_render.load_glb(raw.view_of(), limits)?
+            gltf_render.load_glb_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
         } catch {
             e => {
                 errln("load glb error: ${e.message}")
@@ -210,6 +210,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         time_sec: t_sec,
         key_light_dir: math.Vec3.new(0.45, 0.75, 0.50).normalize_or_zero(),
         ambient_strength: 0.35,
+        studio_lights_with_ibl: false,
     }
     let t0 = std.perf.now_ns()
     let fb = try {
@@ -223,8 +224,9 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), ibl_opt, env_strength, cam, cfg, mut fb)
     let t1 = std.perf.now_ns()
     let ms = (t1 - t0).to_f64() / 1.0e6
+    let st = fb.stats
     let png = try {
-        fb.to_png()?
+        fb.into_png()?
     } catch {
         e => {
             errln("png error: ${e.message}")
@@ -239,7 +241,7 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             return 1
         }
     }
-    outln("ok meshes=${fb.stats.mesh_count} tris=${fb.stats.tri_count} drawn=${fb.stats.drawn_tris} culled=${fb.stats.culled_tris} tex=${fb.stats.tex_count} tex_skipped=${fb.stats.tex_skipped} anims=${fb.stats.anim_count} load_ms=${load_ms} bake_ms=${bake_ms} render_ms=${ms}")
+    outln("ok meshes=${st.mesh_count} tris=${st.tri_count} drawn=${st.drawn_tris} culled=${st.culled_tris} tex=${st.tex_count} tex_skipped=${st.tex_skipped} anims=${st.anim_count} load_ms=${load_ms} bake_ms=${bake_ms} render_ms=${ms}")
     0
 }
 

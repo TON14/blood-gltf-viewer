@@ -90,7 +90,10 @@ def fetch_gltf_samples(cache_dir: str, pin: dict) -> str:
 
 
 def copy_render_sources(src_render: str, dst_render: str) -> None:
-    ignore = shutil.ignore_patterns(".blood-cache", "target", "__pycache__", "*.pyc", "*.wasm", "*.o", "*.so", "*.dylib", "*.a")
+    ignore = shutil.ignore_patterns(
+        ".blood-cache", "target", "__pycache__", "*.pyc", "*.wasm", "*.o", "*.so", "*.dylib", "*.a",
+        "bench", "*_bench.blood",
+    )
     shutil.copytree(src_render, dst_render, ignore=ignore)
 
 
@@ -430,7 +433,7 @@ def main() -> int:
                         f3 = 1
                     record(
                         "blender_oracle_v3", p3, f3, 0, int(d3.get("false_accepts", 0)),
-                        notes="Draco visual oracle (morph_primitives_draco uses 0.89 IoU floor)",
+                        notes="Draco visual oracle (all cases enforce >=0.98 IoU, <=4px bbox, >=0.35 luma_r)",
                         details=d3,
                     )
                 else:

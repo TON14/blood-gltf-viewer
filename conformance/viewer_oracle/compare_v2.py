@@ -51,7 +51,7 @@ def mean_luma_fg(rgba: np.ndarray) -> float:
 
 
 def evaluate_v2_case(m: dict, stats: dict, *, is_hdr: bool) -> list[str]:
-    min_luma = 0.65 if is_hdr else 0.40
+    min_luma = 0.78 if is_hdr else 0.40
     reasons = []
     if m["ref_px"] <= 500:
         reasons.append(f"ref_px={m['ref_px']}<=500")
@@ -80,10 +80,10 @@ def evaluate_env_sensitivity(ref_rgba: np.ndarray, base_rgba: np.ndarray, got_rg
         reasons.append(f"bbox_err={m['bbox_err_px']}>4")
     if m["got_px"] <= 500:
         reasons.append(f"got_px={m['got_px']}<=500")
-    if m["fg_luma_corr"] < 0.40:
-        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<0.40")
-    if vs_base["fg_luma_corr"] < 0.50:
-        reasons.append(f"luma_r_vs_025={vs_base['fg_luma_corr']:.4f}<0.50")
+    if m["fg_luma_corr"] < 0.65:
+        reasons.append(f"luma_r={m['fg_luma_corr']:.4f}<0.65")
+    if vs_base["fg_luma_corr"] < 0.80:
+        reasons.append(f"luma_r_vs_025={vs_base['fg_luma_corr']:.4f}<0.80")
     if int(stats.get("tex", 0)) <= 0 or int(stats.get("tex_skipped", -1)) != 0:
         reasons.append(f"tex={stats.get('tex', '?')}/skip={stats.get('tex_skipped', '?')}")
 
@@ -95,10 +95,10 @@ def evaluate_env_sensitivity(ref_rgba: np.ndarray, base_rgba: np.ndarray, got_rg
         float(np.abs(got_rgba[both, :3].astype(np.float64) - base_rgba[both, :3].astype(np.float64)).mean())
         if both.any() else 0.0
     )
-    if luma_delta < 15.0:
-        reasons.append(f"luma_delta={luma_delta:.2f}<15.0")
-    if rgb_mae_vs_base < 15.0:
-        reasons.append(f"rgb_mae_vs_025={rgb_mae_vs_base:.2f}<15.0")
+    if luma_delta < 40.0:
+        reasons.append(f"luma_delta={luma_delta:.2f}<40.0")
+    if rgb_mae_vs_base < 40.0:
+        reasons.append(f"rgb_mae_vs_025={rgb_mae_vs_base:.2f}<40.0")
     info = {
         "ref_case": "damaged_helmet_hdr",
         "luma_env_025": round(base_luma, 2),
@@ -108,10 +108,10 @@ def evaluate_env_sensitivity(ref_rgba: np.ndarray, base_rgba: np.ndarray, got_rg
         "luma_corr_vs_ref": m["fg_luma_corr"],
         "luma_corr_vs_025": vs_base["fg_luma_corr"],
         "ok": (
-            luma_delta >= 15.0
-            and rgb_mae_vs_base >= 15.0
-            and m["fg_luma_corr"] >= 0.40
-            and vs_base["fg_luma_corr"] >= 0.50
+            luma_delta >= 40.0
+            and rgb_mae_vs_base >= 40.0
+            and m["fg_luma_corr"] >= 0.65
+            and vs_base["fg_luma_corr"] >= 0.80
         ),
     }
     return reasons, info

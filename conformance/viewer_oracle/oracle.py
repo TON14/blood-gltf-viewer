@@ -82,9 +82,10 @@ bpy.ops.import_scene.gltf(filepath=spec["path"])
 scene = bpy.context.scene
 if spec["anim"] >= 0 and bpy.data.actions:
     fps = float(scene.render.fps) / float(scene.render.fps_base)
-    act = bpy.data.actions[0]
-    f0 = float(act.frame_range[0])
-    frame = f0 + spec["time"] * fps
+    # glTF 2.0 sampler timestamps are absolute seconds from t=0.0 (Blender places
+    # CesiumMan's first keyframe t=0.04167s at frame 1, so adding act.frame_range[0]
+    # shifts every non-zero sample forward by 1 full frame).
+    frame = spec["time"] * fps
     fi = int(math.floor(frame))
     scene.frame_set(fi, subframe=frame - float(fi))
     bpy.context.view_layer.update()
@@ -309,10 +310,10 @@ def evaluate_v1_case(m: dict, stats: dict, *, require_tex: bool) -> list[str]:
     reasons = []
     if m["ref_px"] <= 500:
         reasons.append(f"ref_px={m['ref_px']}<=500")
-    if m["iou"] < 0.88:
-        reasons.append(f"iou={m['iou']:.4f}<0.88")
-    if m["bbox_err_px"] > 8:
-        reasons.append(f"bbox_err={m['bbox_err_px']}>8")
+    if m["iou"] < 0.98:
+        reasons.append(f"iou={m['iou']:.4f}<0.98")
+    if m["bbox_err_px"] > 2:
+        reasons.append(f"bbox_err={m['bbox_err_px']}>2")
     if m["got_px"] <= 500:
         reasons.append(f"got_px={m['got_px']}<=500")
     if m["fg_luma_corr"] < 0.15:

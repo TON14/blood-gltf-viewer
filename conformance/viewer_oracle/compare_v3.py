@@ -30,18 +30,8 @@ DEFAULT_THRESHOLD = {
     "min_fg_px": 500,
 }
 
-# Explicit documented overrides for known unimplemented viewer features.
-CASE_THRESHOLDS = {
-    # Static morph target weights are not yet implemented in the viewer; baseline is
-    # iou=0.9052, bbox_err=6px, luma_r=+0.1184 against Blender's morphed pose.
-    # min_luma_corr=0.05 ensures flat constant-color collapse (luma_r=0.0) fails.
-    "morph_primitives_draco": {
-        "min_iou": 0.89,
-        "max_bbox_err_px": 8,
-        "min_luma_corr": 0.05,
-        "min_fg_px": 500,
-    },
-}
+# All v3 cases (including morph_primitives_draco) enforce DEFAULT_THRESHOLD.
+CASE_THRESHOLDS: dict[str, dict] = {}
 
 
 def evaluate_v3_case(m: dict, stats: dict, th: dict) -> list[str]:

@@ -22,12 +22,13 @@ priv fn make_test_scene(move prims: Vec<LoadedPrim>, move mats: Vec<LoadedMat>) 
             rotation: math.Quat.IDENTITY,
             scale: math.Vec3.ONE,
             matrix: .None,
+            weights: [],
         },
     ]
     let scene = LoadedScene {
         roots: [0],
         nodes,
-        meshes: [LoadedMesh { prims: move prims }],
+        meshes: [LoadedMesh { weights: [], prims: move prims }],
         skins: [],
         anims: [],
         materials: move mats,
@@ -84,6 +85,7 @@ test "z-buffer depth ordering and backface culling" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(0),
     }
     let p_far = LoadedPrim {
@@ -91,11 +93,12 @@ test "z-buffer depth ordering and backface culling" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(1),
     }
     let scene = make_test_scene([p_near, p_far], [solid_mat(1.0, 0.0, 0.0, 1.0, .Opaque, true), solid_mat(0.0, 0.0, 1.0, 1.0, .Opaque, true)])
     let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
-    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3, studio_lights_with_ibl: false }
     let fb = Framebuffer.new(32, 32)?
     render_scene(scene, cam, cfg, mut fb)
     let center = (16 * 32 + 16) * 4
@@ -113,12 +116,13 @@ test "negative scale flips winding per glTF 2.0" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2],
+        morph_targets: [],
         material: .Some(0),
     }
     let scene = make_test_scene([prim], [solid_mat(0.0, 1.0, 0.0, 1.0, .Opaque, true)])
     scene.nodes[0].scale = math.Vec3.new(-1.0, 1.0, 1.0)
     let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
-    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3, studio_lights_with_ibl: false }
     let fb = Framebuffer.new(32, 32)?
     render_scene(scene, cam, cfg, mut fb)
     assert count_opaque_px(fb) > 20
@@ -130,6 +134,7 @@ test "near plane clipping straddling camera" {
         normals: [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2],
+        morph_targets: [],
         material: .Some(0),
     }
     let scene = make_test_scene([prim], [LoadedMat {
@@ -140,7 +145,7 @@ test "near plane clipping straddling camera" {
         double_sided: true, unlit: true,
     }])
     let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 1.0), target: math.Vec3.new(0.0, 0.0, -1.0), up: math.Vec3.Y, yfov: 1.0, znear: 0.1, zfar: 100.0 }
-    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3, studio_lights_with_ibl: false }
     let fb = Framebuffer.new(32, 32)?
     render_scene(scene, cam, cfg, mut fb)
     assert count_opaque_px(fb) > 50
@@ -153,19 +158,20 @@ test "inactive scene roots and hidden parent subtree excluded" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(0),
     }
     let scene = LoadedScene {
         roots: [0],
         nodes: [
             // Node 0: hidden parent
-            LoadedNode { mesh: .None, skin: .None, visible: false, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .None, skin: .None, visible: false, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
             // Node 1: visible child under hidden parent (must NOT render!)
-            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
             // Node 2: detached inactive-scene node (must NOT render!)
-            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
         ],
-        meshes: [LoadedMesh { prims: [quad] }],
+        meshes: [LoadedMesh { weights: [], prims: [quad] }],
         skins: [], anims: [],
         materials: [solid_mat(1.0, 0.0, 0.0, 1.0, .Opaque, true)],
         textures: [], images: [], tex_atlas: [],
@@ -175,7 +181,7 @@ test "inactive scene roots and hidden parent subtree excluded" {
     compute_scene_bounds(mut scene)
     assert !scene.has_bounds
     let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
-    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 0], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3, studio_lights_with_ibl: false }
     let fb = Framebuffer.new(32, 32)?
     render_scene(scene, cam, cfg, mut fb)
     assert count_opaque_px(fb) == 0
@@ -196,15 +202,16 @@ test "skinning zero weight, OOB joint, and bounds ignoring mesh node transform" 
         joints: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
         weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
         indices: [0, 1, 2],
+        morph_targets: [],
         material: .None,
     }
     let scene = LoadedScene {
         roots: [0, 1],
         nodes: [
-            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [], translation: math.Vec3.new(100.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
-            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(5.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [], translation: math.Vec3.new(100.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
+            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(5.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
         ],
-        meshes: [LoadedMesh { prims: [tri] }],
+        meshes: [LoadedMesh { weights: [], prims: [tri] }],
         skins: [LoadedSkin { joints: [1], ibms: [math.Mat4.IDENTITY] }],
         anims: [], materials: [], textures: [], images: [], tex_atlas: [],
         bounds_lo: math.Vec3.ZERO, bounds_hi: math.Vec3.ZERO, has_bounds: false,
@@ -251,6 +258,7 @@ test "alpha mask and blend compositing in linear space" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(0),
     }
     let p_fg = LoadedPrim {
@@ -258,6 +266,7 @@ test "alpha mask and blend compositing in linear space" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(1),
     }
     let p_cut = LoadedPrim {
@@ -265,6 +274,7 @@ test "alpha mask and blend compositing in linear space" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(2),
     }
     let scene = make_test_scene([p_bg, p_fg, p_cut], [
@@ -273,7 +283,7 @@ test "alpha mask and blend compositing in linear space" {
         solid_mat(0.0, 1.0, 0.0, 0.2, .Mask, true),
     ])
     let cam = Camera { eye: math.Vec3.new(0.0, 0.0, 2.0), target: math.Vec3.ZERO, up: math.Vec3.Y, yfov: 0.785398, znear: 0.1, zfar: 100.0 }
-    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 255], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3 }
+    let cfg = RenderConfig { bg_rgba: [0, 0, 0, 255], unlit_mode: true, anim_index: .None, time_sec: 0.0, key_light_dir: math.Vec3.Z, ambient_strength: 0.3, studio_lights_with_ibl: false }
     let fb = Framebuffer.new(32, 32)?
     render_scene(scene, cam, cfg, mut fb)
     let center = (16 * 32 + 16) * 4
@@ -293,13 +303,14 @@ test "KHR_texture_transform texCoord override and animation bounds" {
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2],
+        morph_targets: [],
         material: .None,
     }], [])
     scene.anims.push(LoadedAnim {
         duration: 0.0,
         channels: [LoadedAnimChannel {
             target_node: 0, path: .Translation, interp: .Linear,
-            times: [0.0], vec3_vals: [[1.0, 2.0, 3.0]], quat_vals: [],
+            times: [0.0], vec3_vals: [[1.0, 2.0, 3.0]], quat_vals: [], weight_vals: [],
         }],
     })
     let w = evaluate_world_matrices(scene, .Some(0), -5.0)
@@ -314,6 +325,7 @@ test "pack_scene round-trip byte-exact, packed_bounds, and strict validation" {
         uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(0),
     }
     let mat = LoadedMat {
@@ -656,6 +668,7 @@ test "BIBL round-trip, validation, constant-white energy conservation, and IBL s
         normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
         indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
         material: .Some(0),
     }
     let scene = make_test_scene([quad], [solid_mat(0.8, 0.8, 0.8, 1.0, .Opaque, false)])
@@ -797,24 +810,25 @@ test "unpack_scene_pose matches unpack_scene_meta on animated skinned scene and 
         joints: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
         weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
         indices: [0, 1, 2],
+        morph_targets: [],
         material: .Some(0),
     }
     let scene = LoadedScene {
         roots: [0],
         nodes: [
-            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
-            LoadedNode { mesh: .None, skin: .None, visible: false, children: [2], translation: math.Vec3.new(1.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
-            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(0.0, 2.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .Some(0), skin: .Some(0), visible: true, children: [1], translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
+            LoadedNode { mesh: .None, skin: .None, visible: false, children: [2], translation: math.Vec3.new(1.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
+            LoadedNode { mesh: .None, skin: .None, visible: true, children: [], translation: math.Vec3.new(0.0, 2.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
             // Detached inactive-scene node
-            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.new(9.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None },
+            LoadedNode { mesh: .Some(0), skin: .None, visible: true, children: [], translation: math.Vec3.new(9.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, matrix: .None, weights: [] },
         ],
-        meshes: [LoadedMesh { prims: [prim] }],
+        meshes: [LoadedMesh { weights: [], prims: [prim] }],
         skins: [LoadedSkin { joints: [2], ibms: [math.Mat4.from_translation(math.Vec3.new(0.0, -1.0, 0.0))] }],
         anims: [LoadedAnim {
             duration: 1.0,
             channels: [LoadedAnimChannel {
                 target_node: 2, path: .Translation, interp: .Linear,
-                times: [0.0, 1.0], vec3_vals: [[0.0, 2.0, 0.0], [4.0, 2.0, 0.0]], quat_vals: [],
+                times: [0.0, 1.0], vec3_vals: [[0.0, 2.0, 0.0], [4.0, 2.0, 0.0]], quat_vals: [], weight_vals: [],
             }],
         }],
         materials: [LoadedMat {
@@ -940,4 +954,257 @@ test "KHR_draco_mesh_compression: embedded Draco v2.2 sequential GLB loads and r
     let bad_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\",\"EXT_texture_webp\"],\"extensionsRequired\":[\"KHR_draco_mesh_compression\",\"EXT_texture_webp\"]}"
     let bad_glb = make_test_glb(bad_json, [])
     assert (try { load_glb_with_atlas_limit(bad_glb.view_of(), gltf.Limits.default(), DEFAULT_MAX_ATLAS_BYTES)? }).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_morph_check(prim: LoadedPrim, morph_w: [f32]) -> f32 {
+    let (p, n, t) = apply_morph_deltas(prim, 0, morph_w, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0, 0.0, 0.0, 1.0))
+    p.y + n.z + t.x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_skin_check(jmats: [math.Mat4]) -> f32 {
+    let m = compute_skin_matrix([0, 1, 0, 0], [0.6, 0.4, 0.0, 0.0], jmats)
+    m.w_axis.x + m.x_axis.x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shade_math_check(x: f32, r: f32, nv: f32) -> f32 {
+    let tm = aces_tonemap(x)
+    let br = env_brdf_approx([0.04, 0.5, 0.9], r, nv)
+    tm + br[0] + br[2]
+}
+
+test "zero-alloc hot shader/morph/skin helpers satisfy @budget(max_heap_allocs: 0)" {
+    let prim = LoadedPrim {
+        positions: [[0.0, 0.0, 0.0]],
+        normals: [[0.0, 1.0, 0.0]],
+        tangents: [[1.0, 0.0, 0.0, 1.0]],
+        uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [],
+        morph_targets: [LoadedMorphTarget {
+            pos_deltas: [[0.0, 2.0, 0.0]],
+            nrm_deltas: [[0.0, 0.0, 1.0]],
+            tan_deltas: [[1.0, 0.0, 0.0]],
+        }],
+        material: .None,
+    }
+    let mw: [f32; 1] = [0.5]
+    let m_res = zero_alloc_morph_check(prim, mw)
+    assert (m_res - 3.0).abs() < 1.0e-5
+    let jmats: [math.Mat4; 2] = [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(10.0, 0.0, 0.0))]
+    let s_res = zero_alloc_skin_check(jmats)
+    assert (s_res - 5.0).abs() < 1.0e-5
+    let sh_res = zero_alloc_shade_math_check(2.5, 0.35, 0.7)
+    assert std.f32.is_finite(sh_res) && sh_res > 0.5
+}
+
+test "morph targets: mesh.weights, node.weights override, animated weights, and BSVN v2/pack_scene_into" {
+    let base_tri = LoadedPrim {
+        positions: [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, -0.5]],
+        normals: [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        tangents: [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+        uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2],
+        morph_targets: [LoadedMorphTarget {
+            pos_deltas: [[0.0, 0.4, 0.0], [0.0, 0.4, 0.0], [0.0, 1.0, 0.0]],
+            nrm_deltas: [[0.0, 0.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 0.5]],
+            tan_deltas: [[0.0, 0.2, 0.0], [0.0, 0.2, 0.0], [0.0, 0.2, 0.0]],
+        }],
+        material: .Some(0),
+    }
+    let scene = make_test_scene([base_tri], [solid_mat(1.0, 0.5, 0.2, 1.0, .Opaque, true)])
+    scene.meshes[0].weights = [0.5]
+    compute_scene_bounds(mut scene)
+    assert (scene.bounds_hi.y - 0.5).abs() < 1.0e-5
+    let mw_mesh = evaluate_morph_weights(scene, .None, 0.0)
+    assert (mw_mesh[0][0] - 0.5).abs() < 1.0e-5
+
+    // node.weights overrides mesh.weights
+    scene.nodes[0].weights = [1.0]
+    compute_scene_bounds(mut scene)
+    assert (scene.bounds_hi.y - 1.0).abs() < 1.0e-5
+    let mw_node = evaluate_morph_weights(scene, .None, 0.0)
+    assert (mw_node[0][0] - 1.0).abs() < 1.0e-5
+
+    // Animated weights override both
+    scene.anims.push(LoadedAnim {
+        duration: 1.0,
+        channels: [LoadedAnimChannel {
+            target_node: 0, path: .Weights, interp: .Linear,
+            times: [0.0, 1.0], vec3_vals: [], quat_vals: [], weight_vals: [0.0, 1.0],
+        }],
+    })
+    let mw_anim = evaluate_morph_weights(scene, .Some(0), 0.25)
+    assert (mw_anim[0][0] - 0.25).abs() < 1.0e-5
+
+    // BSVN v2 round-trip via pack_scene_into matches pack_scene byte-for-byte
+    let packed = pack_scene(move scene)
+    let (u_scene, _, _) = unpack_scene_meta(packed.view_of())?
+    let need = packed_scene_len(u_scene)
+    assert need == packed.len()
+    let short_buf = std.bytes.Bytes.zeroed(8).into_vec()
+    assert pack_scene_into(move u_scene, mut short_buf.view_of_mut()) == -(need.to_i64())
+    let (u_scene2, _, _) = unpack_scene_meta(packed.view_of())?
+    let direct = std.bytes.Bytes.zeroed(need).into_vec()
+    let written = pack_scene_into(move u_scene2, mut direct.view_of_mut())
+    assert written == need.to_i64()
+    for i in 0..packed.len() { assert packed[i] == direct[i] }
+    let (u_scene3, _, _) = unpack_scene_meta(direct.view_of())?
+    assert u_scene3.meshes[0].weights.len() == 1 && (u_scene3.meshes[0].weights[0] - 0.5).abs() < 1.0e-5
+    assert u_scene3.nodes[0].weights.len() == 1 && (u_scene3.nodes[0].weights[0] - 1.0).abs() < 1.0e-5
+    assert u_scene3.meshes[0].prims[0].morph_targets.len() == 1
+    assert u_scene3.anims[0].channels[0].weight_vals.len() == 2
+}
+
+test "pure-IBL lighting suppresses studio directional lights when studio_lights_with_ibl is false" {
+    let black_hdr = std.bytes.Bytes.new()
+    black_hdr.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n")
+    let zp = hdr.rgb_to_rgbe(0.0, 0.0, 0.0)
+    for _ in 0..8 { black_hdr.push_bytes(zp) }
+    let black_env = bake_ibl(black_hdr.view_of(), 4, 4, 2, 4)?
+    let quad = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(0),
+    }
+    let scene = make_test_scene([quad], [solid_mat(1.0, 1.0, 1.0, 1.0, .Opaque, false)])
+    let cam = default_camera(scene, 0.0, 0.0, 2.2, 0.785398)
+    let cfg_pure = RenderConfig.default()
+    assert !cfg_pure.studio_lights_with_ibl
+    let black_ibl: Option<IblEnv> = .Some(move black_env)
+    let fb_pure = Framebuffer.new(32, 32)?
+    render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), black_ibl, 1.0, cam, cfg_pure, mut fb_pure)
+    let mid = (16u64 * 32u64 + 16u64) * 4
+    // Under zero-radiance HDR IBL with pure-IBL enabled, lit surface must be pure black
+    assert fb_pure.pixels[mid] == 0 && fb_pure.pixels[mid + 1] == 0 && fb_pure.pixels[mid + 2] == 0 && fb_pure.pixels[mid + 3] == 255
+
+    let cfg_studio = RenderConfig.default()
+    cfg_studio.studio_lights_with_ibl = true
+    let fb_studio = Framebuffer.new(32, 32)?
+    render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), black_ibl, 1.0, cam, cfg_studio, mut fb_studio)
+    assert fb_studio.pixels[mid] > 100
+}
+
+test "parallel scanline-band raster matches sequential bit-for-bit across opaque, mask, blend, and morphs" {
+    let p_op = LoadedPrim {
+        positions: [[-0.6, -0.6, -0.2], [0.6, -0.6, -0.2], [0.6, 0.6, -0.2], [-0.6, 0.6, -0.2]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+        uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [LoadedMorphTarget {
+            pos_deltas: [[0.0, 0.1, 0.0], [0.0, -0.1, 0.0], [0.1, 0.2, 0.0], [-0.1, 0.0, 0.1]],
+            nrm_deltas: [], tan_deltas: [],
+        }],
+        material: .Some(0),
+    }
+    let p_bl = LoadedPrim {
+        positions: [[-0.4, -0.4, 0.2], [0.4, -0.4, 0.2], [0.4, 0.4, 0.2], [-0.4, 0.4, 0.2]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(1),
+    }
+    let scene = make_test_scene([p_op, p_bl], [
+        solid_mat(0.8, 0.3, 0.2, 1.0, .Opaque, false),
+        solid_mat(0.2, 0.7, 0.9, 0.45, .Blend, false),
+    ])
+    scene.meshes[0].weights = [0.6]
+    let cam = default_camera(scene, 0.35, 0.2, 2.3, 0.785398)
+    let cfg = RenderConfig.default()
+    let fb_seq = Framebuffer.new(64, 48)?
+    render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb_seq)
+    let fb_par = Framebuffer.new(64, 48)?
+    provide { std.tasks.PoolTasks } {
+        render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, 7, mut fb_par)
+    }
+    assert fb_seq.stats.drawn_tris == fb_par.stats.drawn_tris
+    assert fb_seq.stats.culled_tris == fb_par.stats.culled_tris
+    for i in 0..fb_seq.pixels.len() {
+        assert fb_seq.pixels[i] == fb_par.pixels[i]
+    }
+    for i in 0..fb_seq.depth.len() {
+        assert std.f32.to_bits(fb_seq.depth[i]) == std.f32.to_bits(fb_par.depth[i])
+    }
+    let fb_par2 = Framebuffer.new(64, 48)?
+    provide { std.tasks.PoolTasks } {
+        render_scene_with_atlas_ibl_par(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb_par2)
+    }
+    for i in 0..fb_seq.pixels.len() {
+        assert fb_seq.pixels[i] == fb_par2.pixels[i]
+    }
+}
+
+test "verify properties: par == seq bit-exact and aces_tonemap bounded monotone" {
+    verify.property(seed: 2026, trials: 40) { mut t =>
+        let raw = t.uint_span(0, 10000).to_f32() / 1000.0
+        let a = aces_tonemap(raw)
+        let b = aces_tonemap(raw + 0.25)
+        a >= 0.0 && a <= 1.0 && b >= a && b <= 1.0
+    }
+    let p_op = LoadedPrim {
+        positions: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.6, 0.1], [-0.4, 0.4, -0.3]],
+        normals: [[0.0, 0.0, 1.0], [0.2, 0.1, 0.9], [-0.1, 0.3, 0.9], [0.0, 0.0, 1.0]],
+        tangents: [], uv0: [], uv1: [], colors: [], joints: [], weights: [],
+        indices: [0, 1, 2, 0, 2, 3],
+        morph_targets: [],
+        material: .Some(0),
+    }
+    let scene = make_test_scene([p_op], [solid_mat(0.6, 0.7, 0.3, 1.0, .Opaque, false)])
+    verify.property(seed: 777, trials: 12) { mut t =>
+        let yaw = (t.uint_span(0, 628).to_f32() - 314.0) / 100.0
+        let pitch = (t.uint_span(0, 200).to_f32() - 100.0) / 100.0
+        let band_h = t.uint_span(1, 13).to_u32()
+        let cam = default_camera(scene, yaw, pitch, 2.2, 0.785398)
+        let cfg = RenderConfig.default()
+        let fb_s = try { Framebuffer.new(32, 24)? }
+        let fb_p = try { Framebuffer.new(32, 24)? }
+        match (fb_s, fb_p) {
+            (.Ok(s), .Ok(p)) => {
+                render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut s)
+                provide { std.tasks.PoolTasks } {
+                    render_scene_with_atlas_ibl_bands(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, band_h, mut p)
+                }
+                let ok = s.stats.drawn_tris == p.stats.drawn_tris && s.stats.culled_tris == p.stats.culled_tris
+                if ok {
+                    for i in 0..s.pixels.len() {
+                        if s.pixels[i] != p.pixels[i] { ok = false; break }
+                    }
+                }
+                if ok {
+                    for i in 0..s.depth.len() {
+                        if std.f32.to_bits(s.depth[i]) != std.f32.to_bits(p.depth[i]) { ok = false; break }
+                    }
+                }
+                ok
+            },
+            _ => false,
+        }
+    }
+}
+
+test "BSVN v1 backward compatibility with v2 reader" {
+    // Minimal valid BSVN v1 buffer: header(61)+roots(8)+nodes(8)+meshes(8)+skins(8)+anims(8)+mats(8)+tex(8)+imgs(8)+atlas_len(8) = 133 B
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x4E565342) // "BSVN"
+    b.push_u32_le(1)          // v1
+    b.push_byte(1)            // has_bounds
+    b.push_u32_le(std.f32.to_bits(-1.0)); b.push_u32_le(std.f32.to_bits(-1.0)); b.push_u32_le(std.f32.to_bits(-1.0))
+    b.push_u32_le(std.f32.to_bits(1.0)); b.push_u32_le(std.f32.to_bits(1.0)); b.push_u32_le(std.f32.to_bits(1.0))
+    b.push_u64_le(0); b.push_u64_le(0); b.push_u64_le(0)
+    b.push_u32_le(std.f32.to_bits(0.0))
+    for _ in 0..9 { b.push_u64_le(0) } // empty roots, nodes, meshes, skins, anims, mats, tex, imgs, atlas
+    let v1 = b.into_vec()
+    let (hb, _, _, _, _, _, _) = packed_bounds(v1.view_of())?
+    assert hb
+    let (s, _, al) = unpack_scene_meta(v1.view_of())?
+    assert s.nodes.len() == 0 && al == 0
+    let p = unpack_scene_pose(v1.view_of())?
+    assert p.nodes.len() == 0
 }

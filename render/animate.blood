@@ -10,6 +10,20 @@ priv fn node_local_mat(node: LoadedNode, trs_override: bool, t: math.Vec3, r: ma
     math.Mat4.from_scale_rotation_translation(s, r.normalize_or_identity(), t)
 }
 
+priv fn clamp_anim_time(duration: f32, time_sec: f32) -> f32 {
+    if duration > 0.0 && std.f32.is_finite(time_sec) {
+        if time_sec > duration {
+            std.f32.rem_euclid(time_sec, duration)
+        } else if time_sec < 0.0 {
+            0.0
+        } else {
+            time_sec
+        }
+    } else {
+        0.0
+    }
+}
+
 /// Evaluates world matrices and effective visibility for nodes reachable from `scene.roots`.
 /// Nodes in inactive scenes or detached from `scene.roots` stay `visible = false`, and
 /// `KHR_node_visibility` (`node.visible == false`) propagates to the entire subtree.
@@ -29,17 +43,7 @@ pub fn evaluate_world_matrices_and_vis(scene: LoadedScene, anim_index: Option<u6
         .Some(ai) => {
             if ai < scene.anims.len() {
                 let anim = scene.anims[ai]
-                let t = if anim.duration > 0.0 && std.f32.is_finite(time_sec) {
-                    if time_sec > anim.duration {
-                        std.f32.rem_euclid(time_sec, anim.duration)
-                    } else if time_sec < 0.0 {
-                        0.0
-                    } else {
-                        time_sec
-                    }
-                } else {
-                    0.0
-                }
+                let t = clamp_anim_time(anim.duration, time_sec)
                 for ch in anim.channels {
                     let ni = ch.target_node
                     if ni >= n { continue }
@@ -137,6 +141,73 @@ pub fn evaluate_joint_matrices(scene: LoadedScene, worlds: [math.Mat4], skin_ind
         let wm = if jn < worlds.len() { worlds[jn] } else { math.Mat4.IDENTITY }
         let ibm = if j < sk.ibms.len() { sk.ibms[j] } else { math.Mat4.IDENTITY }
         out.push(wm.mul(ibm))
+    }
+    out
+}
+
+priv fn node_target_count(scene: LoadedScene, ni: u64, fallback_len: u64) -> u64 {
+    if ni >= scene.nodes.len() { return fallback_len }
+    let max_t = fallback_len
+    match scene.nodes[ni].mesh {
+        .Some(mi) => {
+            if mi < scene.meshes.len() {
+                if scene.meshes[mi].weights.len() > max_t {
+                    max_t = scene.meshes[mi].weights.len()
+                }
+                for prim in scene.meshes[mi].prims {
+                    if prim.morph_targets.len() > max_t {
+                        max_t = prim.morph_targets.len()
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    max_t
+}
+
+/// Evaluates effective morph target weights per node (node weights override mesh weights;
+/// `.Weights` animation channels override both per glTF 2.0 §3.9.2).
+pub fn evaluate_morph_weights(scene: LoadedScene, anim_index: Option<u64>, time_sec: f32) -> Vec<Vec<f32>> {
+    let n = scene.nodes.len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
+    for ni in 0..n {
+        let node = scene.nodes[ni]
+        if node.weights.len() > 0 {
+            out.push(node.weights.clone())
+        } else {
+            match node.mesh {
+                .Some(mi) => {
+                    if mi < scene.meshes.len() && scene.meshes[mi].weights.len() > 0 {
+                        out.push(scene.meshes[mi].weights.clone())
+                    } else {
+                        out.push([])
+                    }
+                },
+                .None => out.push([]),
+            }
+        }
+    }
+    match anim_index {
+        .Some(ai) => {
+            if ai < scene.anims.len() {
+                let anim = scene.anims[ai]
+                let t = clamp_anim_time(anim.duration, time_sec)
+                for ch in anim.channels {
+                    if ch.path != .Weights { continue }
+                    let ni = ch.target_node
+                    if ni >= n { continue }
+                    let tc = node_target_count(scene, ni, out[ni].len())
+                    if tc == 0 || ch.times.len() == 0 || ch.weight_vals.len() == 0 { continue }
+                    let res = try { gltf.sample_weights(ch.times.view_of(), ch.weight_vals.view_of(), ch.interp, tc, t)? }
+                    match move res {
+                        .Ok(w) => { out[ni] = move w },
+                        .Err(_) => {},
+                    }
+                }
+            }
+        },
+        .None => {},
     }
     out
 }

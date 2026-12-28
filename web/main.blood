@@ -34,16 +34,16 @@ priv fn pack_into(packed: [u8], mut out_buf: [u8]) -> i64 {
     need.to_i64()
 }
 
-/// Decodes a GLB into flat `BSVN` v1 scene bytes.
-/// Returns: `>0` = bytes written, `<0` = `-needed_bytes` (resize `out_buf` and retry), `0` = error (UTF-8 written to `err_buf`).
+/// Decodes a GLB into flat `BSVN` v2 scene bytes directly into `out_buf`.
+/// Returns: `>0` = bytes written, `<0` = `-needed_bytes` (before decoding textures; resize `out_buf` and retry),
+/// `0` = error (UTF-8 written to `err_buf`).
 @export("viewer_pack_glb")
 pub fn viewer_pack_glb(glb: [u8], mut out_buf: [u8], mut err_buf: [u8]) -> i64 {
     let res = try {
-        let scene = gltf_render.load_glb_with_atlas_limit(glb, wasm_limits(), WASM_MAX_ATLAS_BYTES)?
-        gltf_render.pack_scene(move scene)
+        gltf_render.pack_glb_with_atlas_limit_into(glb, wasm_limits(), WASM_MAX_ATLAS_BYTES, mut out_buf)?
     }
     match res {
-        .Ok(packed) => pack_into(packed.view_of(), mut out_buf),
+        .Ok(rc) => rc,
         .Err(e) => {
             let _ = write_err(mut err_buf, e.message)
             0
@@ -51,15 +51,15 @@ pub fn viewer_pack_glb(glb: [u8], mut out_buf: [u8], mut err_buf: [u8]) -> i64 {
     }
 }
 
-/// Decodes a multi-file `.gltf` bundle `[count: u32, (path_len, path, data_len, data)...]` into `BSVN` v1 bytes.
+/// Decodes a multi-file `.gltf` bundle `[count: u32, (path_len, path, data_len, data)...]` into `BSVN` v2 bytes
+/// directly into `out_buf`.
 @export("viewer_pack_gltf_bundle")
 pub fn viewer_pack_gltf_bundle(bundle: [u8], mut out_buf: [u8], mut err_buf: [u8]) -> i64 {
     let res = try {
-        let scene = gltf_render.load_gltf_bundle_with_atlas_limit(bundle, wasm_limits(), WASM_MAX_ATLAS_BYTES)?
-        gltf_render.pack_scene(move scene)
+        gltf_render.pack_gltf_bundle_with_atlas_limit_into(bundle, wasm_limits(), WASM_MAX_ATLAS_BYTES, mut out_buf)?
     }
     match res {
-        .Ok(packed) => pack_into(packed.view_of(), mut out_buf),
+        .Ok(rc) => rc,
         .Err(e) => {
             let _ = write_err(mut err_buf, e.message)
             0
@@ -194,6 +194,7 @@ priv fn render_packed_common(
         time_sec: params[9],
         key_light_dir: math.Vec3.new(0.45, 0.75, 0.50).normalize_or_zero(),
         ambient_strength: 0.35,
+        studio_lights_with_ibl: false,
     }
     let res = try {
         let fb = gltf_render.Framebuffer.new(w, h)?

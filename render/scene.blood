@@ -42,6 +42,12 @@ pub struct LoadedTexture {
     pub sampler: SamplerState
 }
 
+pub struct LoadedMorphTarget {
+    pub pos_deltas: Vec<[f32; 3]>
+    pub nrm_deltas: Vec<[f32; 3]>
+    pub tan_deltas: Vec<[f32; 3]>
+}
+
 pub struct LoadedPrim {
     pub positions: Vec<[f32; 3]>
     pub normals: Vec<[f32; 3]>
@@ -52,10 +58,12 @@ pub struct LoadedPrim {
     pub joints: Vec<[u16; 4]>
     pub weights: Vec<[f32; 4]>
     pub indices: Vec<u32>
+    pub morph_targets: Vec<LoadedMorphTarget>
     pub material: Option<u64>
 }
 
 pub struct LoadedMesh {
+    pub weights: Vec<f32>
     pub prims: Vec<LoadedPrim>
 }
 
@@ -73,6 +81,7 @@ pub struct LoadedNode {
     pub rotation: math.Quat
     pub scale: math.Vec3
     pub matrix: Option<math.Mat4>
+    pub weights: Vec<f32>
 }
 
 pub struct LoadedAnimChannel {
@@ -82,6 +91,7 @@ pub struct LoadedAnimChannel {
     pub times: Vec<f32>
     pub vec3_vals: Vec<[f32; 3]>
     pub quat_vals: Vec<[f32; 4]>
+    pub weight_vals: Vec<f32>
 }
 
 pub struct LoadedAnim {
@@ -443,6 +453,47 @@ priv fn build_scene_inner(
                 },
                 .None => [],
             }
+            let morph_targets: Vec<LoadedMorphTarget> = Vec.with_capacity<LoadedMorphTarget>(prim.targets.len())
+            for target in prim.targets {
+                let pos_d: Vec<[f32; 3]> = []
+                let nrm_d: Vec<[f32; 3]> = []
+                let tan_d: Vec<[f32; 3]> = []
+                for attr in target {
+                    if attr.semantic == "POSITION" {
+                        pos_d = try {
+                            gltf.accessor_vec3_in(doc, buffers, attr.accessor, limits)?
+                        } catch {
+                            e => fail Error.new("morph POSITION read failed: ${e.message}")
+                        }
+                        if pos_d.len() != positions.len() {
+                            fail Error.new("morph POSITION length mismatch (${pos_d.len()} vs ${positions.len()})")
+                        }
+                    } else if attr.semantic == "NORMAL" {
+                        nrm_d = try {
+                            gltf.accessor_vec3_in(doc, buffers, attr.accessor, limits)?
+                        } catch {
+                            e => fail Error.new("morph NORMAL read failed: ${e.message}")
+                        }
+                        if nrm_d.len() != positions.len() {
+                            fail Error.new("morph NORMAL length mismatch (${nrm_d.len()} vs ${positions.len()})")
+                        }
+                    } else if attr.semantic == "TANGENT" {
+                        tan_d = try {
+                            gltf.accessor_vec3_in(doc, buffers, attr.accessor, limits)?
+                        } catch {
+                            e => fail Error.new("morph TANGENT read failed: ${e.message}")
+                        }
+                        if tan_d.len() != positions.len() {
+                            fail Error.new("morph TANGENT length mismatch (${tan_d.len()} vs ${positions.len()})")
+                        }
+                    }
+                }
+                morph_targets.push(LoadedMorphTarget {
+                    pos_deltas: move pos_d,
+                    nrm_deltas: move nrm_d,
+                    tan_deltas: move tan_d,
+                })
+            }
             prims.push(LoadedPrim {
                 positions: move positions,
                 normals: move final_normals,
@@ -453,10 +504,13 @@ priv fn build_scene_inner(
                 joints: move joints,
                 weights: move weights,
                 indices: move indices,
+                morph_targets: move morph_targets,
                 material: prim.material,
             })
         }
-        meshes.push(LoadedMesh { prims: move prims })
+        let mesh_weights: Vec<f32> = Vec.with_capacity<f32>(mesh.weights.len())
+        for w in mesh.weights { mesh_weights.push(w.to_f32()) }
+        meshes.push(LoadedMesh { weights: move mesh_weights, prims: move prims })
     }
 
     let skins: Vec<LoadedSkin> = []
@@ -488,6 +542,8 @@ priv fn build_scene_inner(
             .Some(m) => .Some(mat4_from_f64(m)),
             .None => .None,
         }
+        let node_weights: Vec<f32> = Vec.with_capacity<f32>(n.weights.len())
+        for w in n.weights { node_weights.push(w.to_f32()) }
         nodes.push(LoadedNode {
             mesh: n.mesh,
             skin: n.skin,
@@ -497,6 +553,7 @@ priv fn build_scene_inner(
             rotation: math.Quat.from_xyzw(n.rotation[0].to_f32(), n.rotation[1].to_f32(), n.rotation[2].to_f32(), n.rotation[3].to_f32()),
             scale: math.Vec3.new(n.scale[0].to_f32(), n.scale[1].to_f32(), n.scale[2].to_f32()),
             matrix: mat_opt,
+            weights: move node_weights,
         })
     }
 
@@ -550,6 +607,7 @@ priv fn build_scene_inner(
                         times: move times,
                         vec3_vals: move vals,
                         quat_vals: [],
+                        weight_vals: [],
                     })
                 },
                 .Scale => {
@@ -565,6 +623,7 @@ priv fn build_scene_inner(
                         times: move times,
                         vec3_vals: move vals,
                         quat_vals: [],
+                        weight_vals: [],
                     })
                 },
                 .Rotation => {
@@ -580,6 +639,23 @@ priv fn build_scene_inner(
                         times: move times,
                         vec3_vals: [],
                         quat_vals: move vals,
+                        weight_vals: [],
+                    })
+                },
+                .Weights => {
+                    let vals = try {
+                        gltf.accessor_scalar_f32_in(doc, buffers, smp.output, limits)?
+                    } catch {
+                        e => fail Error.new("animation weights read failed: ${e.message}")
+                    }
+                    channels.push(LoadedAnimChannel {
+                        target_node: tn,
+                        path: .Weights,
+                        interp: smp.interpolation,
+                        times: move times,
+                        vec3_vals: [],
+                        quat_vals: [],
+                        weight_vals: move vals,
                     })
                 },
                 _ => {},
@@ -630,9 +706,24 @@ priv fn compute_scene_bounds(mut scene: LoadedScene) {
             .Some(si) => evaluate_joint_matrices(scene, worlds.view_of(), si),
             .None => [],
         }
+        let m_weights: [f32] = if node.weights.len() > 0 {
+            node.weights.view_of()
+        } else {
+            scene.meshes[mi].weights.view_of()
+        }
         for prim in scene.meshes[mi].prims {
             for vi in 0..prim.positions.len() {
                 let p_local = math.Vec3.new(prim.positions[vi][0], prim.positions[vi][1], prim.positions[vi][2])
+                if prim.morph_targets.len() > 0 && m_weights.len() > 0 {
+                    let nt = std.num.min<u64>(prim.morph_targets.len(), m_weights.len())
+                    for k in 0..nt {
+                        let wk = m_weights[k]
+                        if wk != 0.0 && std.f32.is_finite(wk) && vi < prim.morph_targets[k].pos_deltas.len() {
+                            let d = prim.morph_targets[k].pos_deltas[vi]
+                            p_local = p_local.add(math.Vec3.new(d[0] * wk, d[1] * wk, d[2] * wk))
+                        }
+                    }
+                }
                 let wp = if is_skinned && vi < prim.joints.len() && vi < prim.weights.len() && joint_mats.len() > 0 {
                     let sm = compute_skin_matrix(prim.joints[vi], prim.weights[vi], joint_mats.view_of())
                     sm.transform_point3(p_local)
@@ -663,6 +754,12 @@ priv struct KtxPlan {
     w: u32
     h: u32
     level_count: u32
+}
+
+@derive(Copy)
+priv struct RasterPlan {
+    img_idx: u64
+    byte_len: u64
 }
 
 priv fn collect_referenced_images(doc: gltf.Document) -> Vec<bool> {
@@ -727,6 +824,42 @@ priv fn select_ktx_mip_bias(plans: [KtxPlan], rem_budget: u64) -> u32 fails { Er
     fail Error.new("decoded texture atlas exceeds limit (${rem_budget} bytes remaining for KTX2 textures)")
 }
 
+priv fn plan_image_slice(
+    img_bytes: [u8],
+    img_idx: u64,
+    ktx_limits: ktx.Limits,
+    max_atlas_bytes: u64,
+    mut raster_plans: Vec<RasterPlan>,
+    mut raster_bytes: u64,
+    mut ktx_plans: Vec<KtxPlan>,
+    mut skipped: u64,
+) fails { Error } {
+    if is_ktx2(img_bytes) {
+        let hdr_res = try { ktx2_header_mip_dims(img_bytes, ktx_limits)? }
+        match hdr_res {
+            .Ok((w, h, levels)) => ktx_plans.push(KtxPlan { img_idx, w, h, level_count: levels }),
+            .Err(_) => { skipped = skipped + 1 },
+        }
+        return
+    }
+    match image.probe(img_bytes, image.Caps.default()) {
+        .Some(hdr) => {
+            let sz = match checked_mip_rgba_bytes(hdr.w, hdr.h, 0) {
+                .Some(n) => n,
+                .None => fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)"),
+            }
+            if sz > max_atlas_bytes || raster_bytes > max_atlas_bytes - sz {
+                fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)")
+            }
+            raster_bytes = raster_bytes + sz
+            raster_plans.push(RasterPlan { img_idx, byte_len: sz })
+        },
+        .None => {
+            skipped = skipped + 1
+        },
+    }
+}
+
 priv fn store_decoded_at(
     img_bytes: [u8],
     img_idx: u64,
@@ -738,20 +871,49 @@ priv fn store_decoded_at(
     mut decoded: u64,
     mut skipped: u64,
 ) fails { Error } {
-    let res = try {
-        decode_texture_mip(img_bytes, mip, ktx_limits)?
+    if is_ktx2(img_bytes) {
+        let res = try {
+            decode_texture_mip(img_bytes, mip, ktx_limits)?
+        }
+        match move res {
+            .Ok(t) => {
+                if t.pixels.len() > max_atlas_bytes || atlas.len() > max_atlas_bytes - t.pixels.len() {
+                    fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)")
+                }
+                let offset = atlas.len()
+                atlas.append_move(move t.pixels)
+                images[img_idx] = Option<TexSpan>.Some(TexSpan { offset, w: t.w, h: t.h })
+                decoded = decoded + 1
+            },
+            .Err(_) => {
+                images[img_idx] = Option<TexSpan>.None
+                skipped = skipped + 1
+            },
+        }
+        return
     }
-    match move res {
-        .Ok(t) => {
-            if t.pixels.len() > max_atlas_bytes || atlas.len() > max_atlas_bytes - t.pixels.len() {
+    let offset = atlas.len()
+    let res = try {
+        image.decode_into(img_bytes, image.Caps.default(), mut atlas)?
+    }
+    match res {
+        .Ok(hdr) => {
+            let added = atlas.len() - offset
+            if !checked_rgba_fits(hdr.w, hdr.h, added) {
+                atlas.truncate(offset)
+                images[img_idx] = Option<TexSpan>.None
+                skipped = skipped + 1
+                return
+            }
+            if added > max_atlas_bytes || offset > max_atlas_bytes - added {
+                atlas.truncate(offset)
                 fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)")
             }
-            let offset = atlas.len()
-            atlas.append_move(move t.pixels)
-            images[img_idx] = Option<TexSpan>.Some(TexSpan { offset, w: t.w, h: t.h })
+            images[img_idx] = Option<TexSpan>.Some(TexSpan { offset, w: hdr.w, h: hdr.h })
             decoded = decoded + 1
         },
         .Err(_) => {
+            atlas.truncate(offset)
             images[img_idx] = Option<TexSpan>.None
             skipped = skipped + 1
         },
@@ -786,6 +948,235 @@ priv fn push_decoded_image(
     }
 }
 
+priv fn planned_atlas_budget(
+    raster_bytes: u64,
+    ktx_plans: [KtxPlan],
+    max_atlas_bytes: u64,
+) -> (u32, u64) fails { Error } {
+    let rem_budget = if raster_bytes <= max_atlas_bytes { max_atlas_bytes - raster_bytes } else { 0 }
+    let mip_bias = select_ktx_mip_bias(ktx_plans, rem_budget)?
+    let ktx_bytes = match estimate_ktx_atlas_bytes(ktx_plans, mip_bias, rem_budget) {
+        .Some(n) => n,
+        .None => fail Error.new("decoded texture atlas exceeds limit (${max_atlas_bytes} bytes)"),
+    }
+    (mip_bias, raster_bytes + ktx_bytes)
+}
+
+priv fn load_glb_plan_decode(
+    doc: gltf.Document,
+    buffers: [Vec<u8>],
+    limits: gltf.Limits,
+    max_atlas_bytes: u64,
+    check_cap: Option<u64>,
+) -> (Option<LoadedScene>, i64) fails { Error } {
+    let ktx_limits = default_ktx_limits(max_atlas_bytes)
+    let referenced = collect_referenced_images(doc)
+    let raster_plans: Vec<RasterPlan> = []
+    let raster_bytes: u64 = 0
+    let ktx_plans: Vec<KtxPlan> = []
+    let tex_skipped: u64 = 0
+    for i in 0..doc.images.len() {
+        if !referenced[i] { continue }
+        match doc.images[i].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        plan_image_slice(img_bytes, i, ktx_limits, max_atlas_bytes, mut raster_plans, mut raster_bytes, mut ktx_plans, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_in(doc, buffers, i, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        plan_image_slice(img_bytes.view_of(), i, ktx_limits, max_atlas_bytes, mut raster_plans, mut raster_bytes, mut ktx_plans, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    let (mip_bias, total_atlas_bytes) = planned_atlas_budget(raster_bytes, ktx_plans.view_of(), max_atlas_bytes)?
+    let empty_images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
+    let scene = build_scene_inner(doc, buffers, move empty_images, [], 0, tex_skipped, limits)?
+
+    match check_cap {
+        .Some(cap) => {
+            // Each planned image expands `images[i]` from 1 B (.None) to 17 B (.Some(TexSpan)).
+            let span_slack = (raster_plans.len() + ktx_plans.len()) * 16
+            let upper = packed_scene_len(scene) + span_slack + total_atlas_bytes
+            if upper > cap {
+                return (.None, -(upper.to_i64()))
+            }
+        },
+        .None => {},
+    }
+
+    let atlas: Vec<u8> = Vec.with_capacity<u8>(total_atlas_bytes)
+    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
+    let tex_decoded: u64 = 0
+    for rp in raster_plans {
+        match doc.images[rp.img_idx].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        store_decoded_at(img_bytes, rp.img_idx, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_in(doc, buffers, rp.img_idx, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        store_decoded_at(img_bytes.view_of(), rp.img_idx, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    for p in ktx_plans {
+        let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+        let lvl = std.num.min<u32>(mip_bias, max_l)
+        match doc.images[p.img_idx].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        store_decoded_at(img_bytes, p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_in(doc, buffers, p.img_idx, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    scene.images = move images
+    scene.tex_atlas = move atlas
+    scene.tex_decoded = tex_decoded
+    scene.tex_skipped = tex_skipped
+    (.Some(move scene), 0)
+}
+
+priv fn load_gltf_plan_decode(
+    doc: gltf.Document,
+    buffers: [Vec<u8>],
+    limits: gltf.Limits,
+    max_atlas_bytes: u64,
+    check_cap: Option<u64>,
+) -> (Option<LoadedScene>, i64) needs { gltf.ResourceLoader } fails { Error } {
+    let ktx_limits = default_ktx_limits(max_atlas_bytes)
+    let referenced = collect_referenced_images(doc)
+    let raster_plans: Vec<RasterPlan> = []
+    let raster_bytes: u64 = 0
+    let ktx_plans: Vec<KtxPlan> = []
+    let tex_skipped: u64 = 0
+    for i in 0..doc.images.len() {
+        if !referenced[i] { continue }
+        match doc.images[i].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        plan_image_slice(img_bytes, i, ktx_limits, max_atlas_bytes, mut raster_plans, mut raster_bytes, mut ktx_plans, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_with(doc, buffers, i, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        plan_image_slice(img_bytes.view_of(), i, ktx_limits, max_atlas_bytes, mut raster_plans, mut raster_bytes, mut ktx_plans, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    let (mip_bias, total_atlas_bytes) = planned_atlas_budget(raster_bytes, ktx_plans.view_of(), max_atlas_bytes)?
+    let empty_images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
+    let scene = build_scene_inner(doc, buffers, move empty_images, [], 0, tex_skipped, limits)?
+
+    match check_cap {
+        .Some(cap) => {
+            let span_slack = (raster_plans.len() + ktx_plans.len()) * 16
+            let upper = packed_scene_len(scene) + span_slack + total_atlas_bytes
+            if upper > cap {
+                return (.None, -(upper.to_i64()))
+            }
+        },
+        .None => {},
+    }
+
+    let atlas: Vec<u8> = Vec.with_capacity<u8>(total_atlas_bytes)
+    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
+    let tex_decoded: u64 = 0
+    for rp in raster_plans {
+        match doc.images[rp.img_idx].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        store_decoded_at(img_bytes, rp.img_idx, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_with(doc, buffers, rp.img_idx, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        store_decoded_at(img_bytes.view_of(), rp.img_idx, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    for p in ktx_plans {
+        let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
+        let lvl = std.num.min<u32>(mip_bias, max_l)
+        match doc.images[p.img_idx].buffer_view {
+            .Some(bv_idx) => {
+                let vres = try { gltf.buffer_view_bytes_in(doc, buffers, bv_idx)? }
+                match vres {
+                    .Ok(img_bytes) => {
+                        store_decoded_at(img_bytes, p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+            .None => {
+                let resolved = try { gltf.resolve_image_with(doc, buffers, p.img_idx, limits)? }
+                match move resolved {
+                    .Ok((_, img_bytes)) => {
+                        store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
+                    },
+                    .Err(_) => { tex_skipped = tex_skipped + 1 },
+                }
+            },
+        }
+    }
+    scene.images = move images
+    scene.tex_atlas = move atlas
+    scene.tex_decoded = tex_decoded
+    scene.tex_skipped = tex_skipped
+    (.Some(move scene), 0)
+}
+
 pub fn load_glb_with_atlas_limit(bytes: [u8], limits: gltf.Limits, max_atlas_bytes: u64) -> LoadedScene fails { Error } {
     let (doc, bin) = try {
         gltf.parse_glb_document(bytes, limits)?
@@ -802,59 +1193,36 @@ pub fn load_glb_with_atlas_limit(bytes: [u8], limits: gltf.Limits, max_atlas_byt
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }
-    let ktx_limits = default_ktx_limits(max_atlas_bytes)
-    let referenced = collect_referenced_images(doc)
-    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
-    let atlas: Vec<u8> = []
-    let tex_decoded: u64 = 0
-    let tex_skipped: u64 = 0
-    let ktx_plans: Vec<KtxPlan> = []
-    for i in 0..doc.images.len() {
-        if !referenced[i] { continue }
-        let resolved = try {
-            gltf.resolve_image_in(doc, buffers.view_of(), i, limits)?
-        }
-        match move resolved {
-            .Ok((_, img_bytes)) => {
-                if is_ktx2(img_bytes.view_of()) {
-                    let hdr_res = try { ktx2_header_mip_dims(img_bytes.view_of(), ktx_limits)? }
-                    match hdr_res {
-                        .Ok((w, h, levels)) => ktx_plans.push(KtxPlan { img_idx: i, w, h, level_count: levels }),
-                        .Err(_) => { tex_skipped = tex_skipped + 1 },
-                    }
-                } else {
-                    store_decoded_at(img_bytes.view_of(), i, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
-                }
-            },
-            .Err(_) => {
-                tex_skipped = tex_skipped + 1
-            },
-        }
+    let (opt, _) = load_glb_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .None)?
+    match move opt {
+        .Some(s) => move s,
+        .None => fail Error.new("internal GLB load error"),
     }
-    if ktx_plans.len() > 0 {
-        let rem_budget = if atlas.len() <= max_atlas_bytes { max_atlas_bytes - atlas.len() } else { 0 }
-        let mip_bias = select_ktx_mip_bias(ktx_plans.view_of(), rem_budget)?
-        for p in ktx_plans {
-            let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
-            let lvl = std.num.min<u32>(mip_bias, max_l)
-            let resolved = try {
-                gltf.resolve_image_in(doc, buffers.view_of(), p.img_idx, limits)?
-            }
-            match move resolved {
-                .Ok((_, img_bytes)) => {
-                    store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
-                },
-                .Err(_) => {
-                    tex_skipped = tex_skipped + 1
-                },
-            }
-        }
-    }
-    build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?
 }
 
-pub fn load_glb(bytes: [u8], limits: gltf.Limits) -> LoadedScene fails { Error } {
-    load_glb_with_atlas_limit(bytes, limits, DEFAULT_MAX_ATLAS_BYTES)?
+/// Parses a GLB and packs directly into `out_buf` (`BSVN` v2).
+/// Returns `-needed_bytes` BEFORE decoding texture pixels when `out_buf` is too small.
+pub fn pack_glb_with_atlas_limit_into(bytes: [u8], limits: gltf.Limits, max_atlas_bytes: u64, mut out_buf: [u8]) -> i64 fails { Error } {
+    let (doc, bin) = try {
+        gltf.parse_glb_document(bytes, limits)?
+    } catch {
+        e => fail Error.new("GLB parse failed: ${e.message}")
+    }
+    try {
+        gltf.check_required_extensions(doc, SUPPORTED_EXTENSIONS)?
+    } catch {
+        e => fail Error.new("unsupported required extension: ${e.message}")
+    }
+    let (doc, buffers) = try {
+        gltf.resolve_all_buffers_and_draco(move doc, bin.view_of(), limits)?
+    } catch {
+        e => fail Error.new("buffer resolve failed: ${e.message}")
+    }
+    let (opt, neg_need) = load_glb_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .Some(out_buf.len()))?
+    match move opt {
+        .Some(s) => pack_scene_into(move s, mut out_buf),
+        .None => neg_need,
+    }
 }
 
 pub fn load_gltf_with_atlas_limit(json_bytes: [u8], glb_bin: [u8], limits: gltf.Limits, max_atlas_bytes: u64) -> LoadedScene needs { gltf.ResourceLoader } fails { Error } {
@@ -873,59 +1241,36 @@ pub fn load_gltf_with_atlas_limit(json_bytes: [u8], glb_bin: [u8], limits: gltf.
     } catch {
         e => fail Error.new("buffer resolve failed: ${e.message}")
     }
-    let ktx_limits = default_ktx_limits(max_atlas_bytes)
-    let referenced = collect_referenced_images(doc)
-    let images: Vec<Option<TexSpan>> = Vec.filled<Option<TexSpan>>(doc.images.len(), Option<TexSpan>.None)
-    let atlas: Vec<u8> = []
-    let tex_decoded: u64 = 0
-    let tex_skipped: u64 = 0
-    let ktx_plans: Vec<KtxPlan> = []
-    for i in 0..doc.images.len() {
-        if !referenced[i] { continue }
-        let resolved = try {
-            gltf.resolve_image_with(doc, buffers.view_of(), i, limits)?
-        }
-        match move resolved {
-            .Ok((_, img_bytes)) => {
-                if is_ktx2(img_bytes.view_of()) {
-                    let hdr_res = try { ktx2_header_mip_dims(img_bytes.view_of(), ktx_limits)? }
-                    match hdr_res {
-                        .Ok((w, h, levels)) => ktx_plans.push(KtxPlan { img_idx: i, w, h, level_count: levels }),
-                        .Err(_) => { tex_skipped = tex_skipped + 1 },
-                    }
-                } else {
-                    store_decoded_at(img_bytes.view_of(), i, 0, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
-                }
-            },
-            .Err(_) => {
-                tex_skipped = tex_skipped + 1
-            },
-        }
+    let (opt, _) = load_gltf_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .None)?
+    match move opt {
+        .Some(s) => move s,
+        .None => fail Error.new("internal glTF load error"),
     }
-    if ktx_plans.len() > 0 {
-        let rem_budget = if atlas.len() <= max_atlas_bytes { max_atlas_bytes - atlas.len() } else { 0 }
-        let mip_bias = select_ktx_mip_bias(ktx_plans.view_of(), rem_budget)?
-        for p in ktx_plans {
-            let max_l = if p.level_count > 0 { p.level_count - 1 } else { 0 }
-            let lvl = std.num.min<u32>(mip_bias, max_l)
-            let resolved = try {
-                gltf.resolve_image_with(doc, buffers.view_of(), p.img_idx, limits)?
-            }
-            match move resolved {
-                .Ok((_, img_bytes)) => {
-                    store_decoded_at(img_bytes.view_of(), p.img_idx, lvl, ktx_limits, max_atlas_bytes, mut atlas, mut images, mut tex_decoded, mut tex_skipped)?
-                },
-                .Err(_) => {
-                    tex_skipped = tex_skipped + 1
-                },
-            }
-        }
-    }
-    build_scene_inner(doc, buffers.view_of(), move images, move atlas, tex_decoded, tex_skipped, limits)?
 }
 
-pub fn load_gltf_with(json_bytes: [u8], glb_bin: [u8], limits: gltf.Limits) -> LoadedScene needs { gltf.ResourceLoader } fails { Error } {
-    load_gltf_with_atlas_limit(json_bytes, glb_bin, limits, DEFAULT_MAX_ATLAS_BYTES)?
+/// Parses a `.gltf` document and packs directly into `out_buf` (`BSVN` v2).
+/// Returns `-needed_bytes` BEFORE decoding texture pixels when `out_buf` is too small.
+pub fn pack_gltf_with_atlas_limit_into(json_bytes: [u8], glb_bin: [u8], limits: gltf.Limits, max_atlas_bytes: u64, mut out_buf: [u8]) -> i64 needs { gltf.ResourceLoader } fails { Error } {
+    let doc = try {
+        gltf.parse(json_bytes, limits)?
+    } catch {
+        e => fail Error.new("glTF parse failed: ${e.message}")
+    }
+    try {
+        gltf.check_required_extensions(doc, SUPPORTED_EXTENSIONS)?
+    } catch {
+        e => fail Error.new("unsupported required extension: ${e.message}")
+    }
+    let (doc, buffers) = try {
+        gltf.resolve_all_buffers_and_draco_with(move doc, glb_bin, limits)?
+    } catch {
+        e => fail Error.new("buffer resolve failed: ${e.message}")
+    }
+    let (opt, neg_need) = load_gltf_plan_decode(doc, buffers.view_of(), limits, max_atlas_bytes, .Some(out_buf.len()))?
+    match move opt {
+        .Some(s) => pack_scene_into(move s, mut out_buf),
+        .None => neg_need,
+    }
 }
 
 pub fn default_camera(scene: LoadedScene, yaw: f32, pitch: f32, dist_scale: f32, yfov: f32) -> Camera {

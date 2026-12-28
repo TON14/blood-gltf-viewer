@@ -1,0 +1,11 @@
+Package {
+    name: "viewer_bench_cli"
+    version: "0.1.0"
+    entry: "viewer_bench_cli.main"
+    deps: [
+        Dep { name: "gltf_render" }
+        Dep { name: "gltf", source: .Git { url: "https://github.com/TON14/blood-gltf.git", tag: "v0.7.0" } }
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+}

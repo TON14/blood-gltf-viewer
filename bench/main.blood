@@ -1,0 +1,127 @@
+namespace viewer_bench_cli
+
+// Usage: viewer_bench_cli <model.glb> <w> <h> <iters> <mode: seq|par|pack|unpack_pose|eval_pose>
+
+priv fn outln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        errln("usage: viewer_bench_cli <model.glb> <w> <h> <iters> <seq|par|pack|unpack_pose|eval_pose>")
+        return 2
+    }
+    let model_p = args[0]
+    let w = try { std.num.parse_u64(args[1])?.to_u32() } catch { _ => return 2 }
+    let h = try { std.num.parse_u64(args[2])?.to_u32() } catch { _ => return 2 }
+    let iters = try { std.num.parse_u64(args[3])? } catch { _ => return 2 }
+    let mode = args[4]
+    if iters == 0 { return 2 }
+
+    let raw = try { std.sys.Fs.read(model_p)? } catch { e => { errln("read failed: ${e}"); return 1 } }
+    let limits = gltf.Limits.default()
+    let scene = try {
+        gltf_render.load_glb_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
+    } catch {
+        e => { errln("load failed: ${e.message}"); return 1 }
+    }
+    let cam = gltf_render.default_camera(scene, 0.55, 0.25, 2.2, 0.7853981633974483)
+    let cfg = gltf_render.RenderConfig.default()
+
+    if mode == "seq" || mode == "par" {
+        let fb = try { gltf_render.Framebuffer.new(w, h)? } catch { e => { errln("fb: ${e.message}"); return 1 } }
+        // Warmup 1 iteration
+        if mode == "par" {
+            gltf_render.render_scene_with_atlas_ibl_par(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
+        } else {
+            gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
+        }
+        let t0 = std.perf.now_ns()
+        let chk: u64 = 0
+        for _ in 0..iters {
+            if mode == "par" {
+                gltf_render.render_scene_with_atlas_ibl_par(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
+            } else {
+                gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
+            }
+            chk = chk.wrapping_add(fb.stats.drawn_tris)
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
+        let mid = ((h / 2).to_u64() * w.to_u64() + (w / 2).to_u64()) * 4
+        let px_hash = fb.pixels[mid].to_u64()
+            .wrapping_add(fb.pixels[mid + 1].to_u64() << 8)
+            .wrapping_add(fb.pixels[mid + 2].to_u64() << 16)
+        outln("mode=${mode} threads=${std.tasks.Tasks.width()} w=${w} h=${h} iters=${iters} ms_per_iter=${ms} drawn=${fb.stats.drawn_tris} chk=${chk} px=${px_hash}")
+        return 0
+    }
+
+    if mode == "pack" {
+        let len = gltf_render.packed_scene_len(scene)
+        let out_buf = std.bytes.Bytes.zeroed(len).into_vec()
+        let t0 = std.perf.now_ns()
+        let last: i64 = 0
+        for _ in 0..iters {
+            let s = try {
+                gltf_render.load_glb_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
+            } catch {
+                e => { errln("reload: ${e.message}"); return 1 }
+            }
+            last = gltf_render.pack_scene_into(move s, mut out_buf.view_of_mut())
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
+        outln("mode=pack bytes=${last} iters=${iters} ms_per_iter=${ms}")
+        return 0
+    }
+
+    let packed = gltf_render.pack_scene(move scene)
+    if mode == "unpack_pose" {
+        let _ = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("warmup: ${e.message}"); return 1 } }
+        let t0 = std.perf.now_ns()
+        let chk: u64 = 0
+        for _ in 0..iters {
+            let p = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("unpack: ${e.message}"); return 1 } }
+            chk = chk.wrapping_add(p.nodes.len()).wrapping_add(p.anims.len())
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
+        outln("mode=unpack_pose bytes=${packed.len()} iters=${iters} ms_per_iter=${ms} chk=${chk}")
+        return 0
+    }
+
+    if mode == "eval_pose" {
+        let pose = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("unpack: ${e.message}"); return 1 } }
+        let anim_opt: Option<u64> = if pose.anims.len() > 0 { .Some(0) } else { .None }
+        let t0 = std.perf.now_ns()
+        let chk: u64 = 0
+        let t: f32 = 0.0
+        for _ in 0..iters {
+            let (worlds, vis) = gltf_render.evaluate_world_matrices_and_vis(pose, anim_opt, t)
+            if pose.skins.len() > 0 {
+                let jm = gltf_render.evaluate_joint_matrices(pose, worlds.view_of(), 0)
+                chk = chk.wrapping_add(jm.len())
+            }
+            if vis.len() > 0 && vis[0] { chk = chk.wrapping_add(1) }
+            t = t + 0.033
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
+        outln("mode=eval_pose nodes=${pose.nodes.len()} skins=${pose.skins.len()} iters=${iters} ms_per_iter=${ms} chk=${chk}")
+        return 0
+    }
+
+    errln("unknown mode: ${mode}")
+    2
+}
+
+pub fn main() -> u8 {
+    let code = provide { std.sys.Host, std.tasks.PoolTasks } { run() }
+    if code < 0 { 1u8 } else if code > 255 { 1u8 } else { code.to_u8() }
+}

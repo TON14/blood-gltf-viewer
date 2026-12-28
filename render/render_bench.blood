@@ -1,0 +1,295 @@
+namespace gltf_render
+
+priv fn bench_make_hdr_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n")
+    for y in 0..8 {
+        let v = y.to_f32() / 7.0
+        for x in 0..16 {
+            let u = x.to_f32() / 15.0
+            let r = 0.25 + 1.8 * u
+            let g = 0.30 + 1.4 * (1.0 - v)
+            let b = 0.45 + 2.2 * (1.0 - v)
+            out.push_bytes(hdr.rgb_to_rgbe(r, g, b))
+        }
+    }
+    out.into_vec()
+}
+
+priv fn bench_make_scene(grid: u64, tex_dim: u32, joint_count: u64, key_count: u64) -> LoadedScene {
+    let side = grid + 1
+    let nverts = side * side
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nverts)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(nverts)
+    let tangents: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(nverts)
+    let uv0: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(nverts)
+    let joints: Vec<[u16; 4]> = Vec.with_capacity<[u16; 4]>(nverts)
+    let weights: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(nverts)
+
+    let inv_g = 1.0 / grid.to_f32()
+    for iy in 0..side {
+        let v = iy.to_f32() * inv_g
+        let y = (0.5 - v) * 1.8
+        for ix in 0..side {
+            let u = ix.to_f32() * inv_g
+            let x = (u - 0.5) * 1.8
+            let z = 0.25 * std.f32.sin(u * std.f32.PI * 2.0) * std.f32.cos(v * std.f32.PI)
+            positions.push([x, y, z])
+            let nx = -0.35 * std.f32.cos(u * std.f32.PI * 2.0)
+            let ny = 0.2 * std.f32.sin(v * std.f32.PI)
+            let nrm = math.Vec3.new(nx, ny, 1.0).normalize_or_zero()
+            normals.push([nrm.x, nrm.y, nrm.z])
+            tangents.push([1.0, 0.0, 0.0, 1.0])
+            uv0.push([u, v])
+            let j0 = if joint_count > 0 { ((iy * joint_count) / side).to_u16() } else { 0u16 }
+            joints.push([j0, 0u16, 0u16, 0u16])
+            weights.push([1.0, 0.0, 0.0, 0.0])
+        }
+    }
+
+    let indices: Vec<u32> = Vec.with_capacity<u32>(grid * grid * 6)
+    for iy in 0..grid {
+        for ix in 0..grid {
+            let a = (iy * side + ix).to_u32()
+            let b = a + 1
+            let c = ((iy + 1) * side + ix).to_u32()
+            let d = c + 1
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(b); indices.push(c); indices.push(d)
+        }
+    }
+    let tri_count = indices.len() / 3
+
+    let tex_bytes = tex_dim.to_u64() * tex_dim.to_u64() * 4
+    let atlas: Vec<u8> = Vec.with_capacity<u8>(tex_bytes)
+    for ty in 0..tex_dim {
+        for tx in 0..tex_dim {
+            let chk = (((tx >> 3) + (ty >> 3)) & 1) == 0
+            let r: u8 = if chk { (80 + (tx & 127)).to_u8() } else { (190 - (ty & 63)).to_u8() }
+            let g: u8 = if chk { (120 + (ty & 63)).to_u8() } else { (90 + (tx & 63)).to_u8() }
+            let b: u8 = (70 + ((tx ^ ty) & 127)).to_u8()
+            atlas.push(r); atlas.push(g); atlas.push(b); atlas.push(255u8)
+        }
+    }
+
+    let nodes: Vec<LoadedNode> = Vec.with_capacity<LoadedNode>(joint_count + 1)
+    let skin_joints: Vec<u64> = Vec.with_capacity<u64>(joint_count)
+    let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(joint_count)
+    nodes.push(LoadedNode {
+        mesh: .Some(0),
+        skin: if joint_count > 0 { .Some(0) } else { .None },
+        visible: true,
+        children: if joint_count > 0 { [1] } else { [] },
+        translation: math.Vec3.ZERO,
+        rotation: math.Quat.IDENTITY,
+        scale: math.Vec3.ONE,
+        matrix: .None,
+        weights: [],
+    })
+    for ji in 0..joint_count {
+        let ni = ji + 1
+        let children: Vec<u64> = if ji + 1 < joint_count { [ni + 1] } else { [] }
+        nodes.push(LoadedNode {
+            mesh: .None,
+            skin: .None,
+            visible: true,
+            children: move children,
+            translation: math.Vec3.new(0.0, if ji == 0 { -0.5 } else { 0.08 }, 0.0),
+            rotation: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+            matrix: .None,
+            weights: [],
+        })
+        skin_joints.push(ni)
+        ibms.push(math.Mat4.from_translation(math.Vec3.new(0.0, 0.5 - ji.to_f32() * 0.08, 0.0)))
+    }
+
+    let channels: Vec<LoadedAnimChannel> = Vec.with_capacity<LoadedAnimChannel>(joint_count * 3)
+    let dur: f32 = 2.0
+    for ji in 0..joint_count {
+        let ni = ji + 1
+        let times: Vec<f32> = Vec.with_capacity<f32>(key_count)
+        let t_vals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(key_count)
+        let s_vals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(key_count)
+        let r_vals: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(key_count)
+        let inv_k = if key_count > 1 { dur / (key_count - 1).to_f32() } else { 1.0 }
+        for ki in 0..key_count {
+            let t = ki.to_f32() * inv_k
+            let ph = t * std.f32.PI + ji.to_f32() * 0.17
+            times.push(t)
+            t_vals.push([0.02 * std.f32.sin(ph), if ji == 0 { -0.5 } else { 0.08 }, 0.0])
+            s_vals.push([1.0, 1.0, 1.0])
+            let ang = 0.08 * std.f32.sin(ph)
+            r_vals.push([0.0, 0.0, std.f32.sin(ang * 0.5), std.f32.cos(ang * 0.5)])
+        }
+        channels.push(LoadedAnimChannel {
+            target_node: ni,
+            path: .Translation,
+            interp: .Linear,
+            times: times.clone(),
+            vec3_vals: move t_vals,
+            quat_vals: [],
+            weight_vals: [],
+        })
+        channels.push(LoadedAnimChannel {
+            target_node: ni,
+            path: .Rotation,
+            interp: .Linear,
+            times: times.clone(),
+            vec3_vals: [],
+            quat_vals: move r_vals,
+            weight_vals: [],
+        })
+        channels.push(LoadedAnimChannel {
+            target_node: ni,
+            path: .Scale,
+            interp: .Linear,
+            times: move times,
+            vec3_vals: move s_vals,
+            quat_vals: [],
+            weight_vals: [],
+        })
+    }
+
+    let prim = LoadedPrim {
+        positions: move positions,
+        normals: move normals,
+        tangents: move tangents,
+        uv0: move uv0,
+        uv1: [],
+        colors: [],
+        joints: move joints,
+        weights: move weights,
+        indices: move indices,
+        morph_targets: [],
+        material: .Some(0),
+    }
+    let mat = LoadedMat {
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        base_color_tex: .Some(LoadedTexRef { index: 0, tex_coord: 0, transform: .None, scale: 1.0 }),
+        metallic_factor: 0.25,
+        roughness_factor: 0.45,
+        mr_tex: .None,
+        normal_tex: .None,
+        occlusion_tex: .None,
+        emissive_tex: .None,
+        emissive_factor: [0.0, 0.0, 0.0],
+        alpha_mode: .Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+        unlit: false,
+    }
+    let scene = LoadedScene {
+        roots: [0],
+        nodes: move nodes,
+        meshes: [LoadedMesh { weights: [], prims: [move prim] }],
+        skins: if joint_count > 0 { [LoadedSkin { joints: move skin_joints, ibms: move ibms }] } else { [] },
+        anims: if joint_count > 0 { [LoadedAnim { duration: dur, channels: move channels }] } else { [] },
+        materials: [move mat],
+        textures: [LoadedTexture { image: 0, sampler: SamplerState.default() }],
+        images: [.Some(TexSpan { offset: 0, w: tex_dim, h: tex_dim })],
+        tex_atlas: move atlas,
+        bounds_lo: math.Vec3.new(-1.0, -1.0, -0.5),
+        bounds_hi: math.Vec3.new(1.0, 1.0, 0.5),
+        has_bounds: true,
+        tri_count,
+        tex_decoded: 1,
+        tex_skipped: 0,
+        anim_duration: if joint_count > 0 { dur } else { 0.0 },
+    }
+    scene
+}
+
+pub fn bench_pack_scene(mut b: std.perf.Bencher) -> u64 {
+    let ref_scene = bench_make_scene(24, 128, 12, 24)
+    let ref_packed = pack_scene(move ref_scene)
+    b.set_bytes_per_iter(ref_packed.len())
+    let last: u64 = 0
+    while b.step() {
+        let scene = bench_make_scene(24, 128, 12, 24)
+        let packed = pack_scene(move scene)
+        last = packed.len().wrapping_add(packed[0].to_u64()).wrapping_add(packed[packed.len() - 1].to_u64())
+    }
+    last
+}
+
+pub fn bench_unpack_scene_pose(mut b: std.perf.Bencher) -> u64 {
+    let scene = bench_make_scene(24, 128, 19, 48)
+    let packed = pack_scene(move scene)
+    b.set_bytes_per_iter(packed.len())
+    let last: u64 = 0
+    while b.step() {
+        let res = try { unpack_scene_pose(packed.view_of())? }
+        match res {
+            .Ok(pose) => {
+                last = pose.nodes.len()
+                    .wrapping_add(pose.skins.len())
+                    .wrapping_add(pose.anims.len())
+                    .wrapping_add(pose.tri_count)
+            },
+            .Err(_) => last = 0,
+        }
+    }
+    last
+}
+
+pub fn bench_eval_pose(mut b: std.perf.Bencher) -> u64 {
+    let scene = bench_make_scene(8, 16, 19, 48)
+    let work_bytes = (scene.nodes.len() * 64 + 19 * 64)
+    b.set_bytes_per_iter(work_bytes)
+    let t: f32 = 0.0
+    let last: u64 = 0
+    while b.step() {
+        let (worlds, vis) = evaluate_world_matrices_and_vis(scene, .Some(0), t)
+        let jmats = evaluate_joint_matrices(scene, worlds.view_of(), 0)
+        let acc: u64 = if vis.len() > 0 && vis[0] { 1 } else { 0 }
+        if jmats.len() > 0 {
+            let m = jmats[jmats.len() - 1]
+            acc = acc.wrapping_add(std.f32.to_bits(m.w_axis.y).to_u64())
+                .wrapping_add(std.f32.to_bits(m.x_axis.x).to_u64())
+        }
+        last = acc
+        t = t + 0.033
+        if t > 2.0 { t = 0.0 }
+    }
+    last
+}
+
+pub fn bench_cpu_pbr_raster(mut b: std.perf.Bencher) -> u64 {
+    let scene = bench_make_scene(32, 128, 0, 0)
+    let hdr_bytes = bench_make_hdr_bytes()
+    let ibl_res = try { bake_ibl(hdr_bytes.view_of(), 16, 16, 4, 8)? }
+    let ibl = match ibl_res {
+        .Ok(e) => e,
+        .Err(_) => return 0,
+    }
+    let w: u32 = 160
+    let h: u32 = 120
+    let fb_res = try { Framebuffer.new(w, h)? }
+    let fb = match fb_res {
+        .Ok(f) => f,
+        .Err(_) => return 0,
+    }
+    let cam = Camera {
+        eye: math.Vec3.new(0.2, 0.15, 2.3),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        yfov: 0.7853981633974483,
+        znear: 0.05,
+        zfar: 50.0,
+    }
+    let cfg = RenderConfig.default()
+    b.set_bytes_per_iter(w.to_u64() * h.to_u64() * 4)
+    let ibl_opt: Option<IblEnv> = .Some(move ibl)
+    let last: u64 = 0
+    while b.step() {
+        render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), ibl_opt, 1.0, cam, cfg, mut fb)
+        let mid = (60u64 * 160u64 + 80u64) * 4
+        let chk: u64 = fb.stats.drawn_tris
+            .wrapping_add(fb.pixels[mid].to_u64() << 16)
+            .wrapping_add(fb.pixels[mid + 1].to_u64() << 8)
+            .wrapping_add(fb.pixels[mid + 2].to_u64())
+        last = chk
+    }
+    last
+}
