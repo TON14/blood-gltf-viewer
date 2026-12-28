@@ -218,21 +218,8 @@ pub fn bench_pack_scene(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_unpack_scene_pose(mut b: std.perf.Bencher) -> u64 {
     let scene = bench_make_scene(24, 128, 19, 48)
-    let skipped_bytes: u64 = scene.tex_atlas.len()
-    for mesh in scene.meshes {
-        for p in mesh.prims {
-            skipped_bytes = skipped_bytes
-                + p.positions.len() * 12 + p.normals.len() * 12 + p.tangents.len() * 16
-                + p.uv0.len() * 8 + p.uv1.len() * 8 + p.colors.len() * 16
-                + p.joints.len() * 8 + p.weights.len() * 16 + p.indices.len() * 4
-            for mt in p.morph_targets {
-                skipped_bytes = skipped_bytes
-                    + (mt.pos_deltas.len() + mt.nrm_deltas.len() + mt.tan_deltas.len()) * 12
-            }
-        }
-    }
+    let parsed_bytes = packed_pose_parsed_bytes(scene)
     let packed = pack_scene(scene)
-    let parsed_bytes = if packed.len() > skipped_bytes { packed.len() - skipped_bytes } else { 0 }
     b.set_bytes_per_iter(parsed_bytes)
     let last: u64 = 0
     while b.step() {

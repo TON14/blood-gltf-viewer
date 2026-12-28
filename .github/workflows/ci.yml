@@ -100,9 +100,14 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood check
           blood lint
+          blood lint --dead \
+            --entry gltf_render.bench_pack_scene \
+            --entry gltf_render.bench_unpack_scene_pose \
+            --entry gltf_render.bench_eval_pose \
+            --entry gltf_render.bench_cpu_pbr_raster
           blood test
 
       - name: Check JavaScript syntax

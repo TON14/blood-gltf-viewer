@@ -89,10 +89,20 @@ jobs:
             sudo apt-get install -y --no-install-recommends lld clang
           fi
 
+      - name: Log host CPU and governor info
+        run: |
+          set -euo pipefail
+          uname -a
+          nproc || true
+          lscpu 2>/dev/null | grep -E '^(Model name|Architecture|CPU\(s\)|Thread\(s\)|Core\(s\)|Socket\(s\)|CPU max MHz|CPU min MHz):' || true
+          gov_path="/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+          if [ -r "$gov_path" ]; then echo "scaling_governor=$(cat "$gov_path")"; else echo "scaling_governor=unavailable"; fi
+          if [ -r /proc/sys/kernel/perf_event_paranoid ]; then echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"; else echo "perf_event_paranoid=unavailable"; fi
+
       - name: Build WASM and run benchmarks
         run: |
           set -euo pipefail
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood build gltf-web-viewer \
             --target wasm32-unknown-unknown \
             --emit cdylib \
@@ -104,7 +114,7 @@ jobs:
           pins = json.load(open("conformance/pinned-commits.json"))
           run.fetch_gltf_samples(os.path.expanduser("~/.cache/blood-conformance/upstreams"), pins["upstreams"]["glTF-Sample-Assets"])
           '
-          blood bench render --samples 10
+          blood bench render --samples 10 --save blood-bench.json
           python3 bench/run.py \
             --models-dir "$HOME/.cache/blood-conformance/upstreams/glTF-Sample-Assets/Models" \
             --wasm "$RUNNER_TEMP/gltf_web_viewer.wasm" \
@@ -114,7 +124,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-report
-          path: benchmark-report.json
+          path: |
+            benchmark-report.json
+            blood-bench.json
           if-no-files-found: error
 
   attach-report:
@@ -137,5 +149,7 @@ jobs:
       - name: Attach report to GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: benchmark-report.json
+          files: |
+            benchmark-report.json
+            blood-bench.json
           fail_on_unmatched_files: true

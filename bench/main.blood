@@ -11,37 +11,55 @@ priv fn errln(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-@overflow(wrap)
-priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
-    (h ^ b.to_u64()) * 1099511628211u64
-}
-
-@overflow(wrap)
-priv fn fnv1a_u32_le(h: u64, v: u32) -> u64 {
-    let a = fnv1a_byte(h, (v & 0xFFu32).to_u8())
-    let b = fnv1a_byte(a, ((v >> 8) & 0xFFu32).to_u8())
-    let c = fnv1a_byte(b, ((v >> 16) & 0xFFu32).to_u8())
-    fnv1a_byte(c, ((v >> 24) & 0xFFu32).to_u8())
-}
-
-@overflow(wrap)
-priv fn fnv1a_u64_le(h: u64, v: u64) -> u64 {
-    let lo = fnv1a_u32_le(h, (v & 0xFFFFFFFFu64).to_u32())
-    fnv1a_u32_le(lo, (v >> 32).to_u32())
-}
-
 priv fn full_frame_hash(fb: gltf_render.Framebuffer) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let px = fb.pixels.view_of()
-    for i in 0..px.len() {
-        h = fnv1a_byte(h, px[i])
-    }
+    let h = std.hash.fnv1a(fb.pixels.view_of())
+    let tmp: [u8; 8] = [0u8; 8]
     let dp = fb.depth.view_of()
     for i in 0..dp.len() {
-        h = fnv1a_u32_le(h, std.f32.to_bits(dp[i]))
+        std.bytes.store_u32_le_slice(mut tmp[0..4], 0, std.f32.to_bits(dp[i]))
+        h = std.hash.fnv1a_from(h, tmp[0..4])
     }
-    h = fnv1a_u64_le(h, fb.stats.drawn_tris)
-    fnv1a_u64_le(h, fb.stats.culled_tris)
+    std.bytes.store_u64_le_slice(mut tmp[0..8], 0, fb.stats.drawn_tris)
+    h = std.hash.fnv1a_from(h, tmp[0..8])
+    std.bytes.store_u64_le_slice(mut tmp[0..8], 0, fb.stats.culled_tris)
+    std.hash.fnv1a_from(h, tmp[0..8])
+}
+
+priv fn elapsed_ns(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 { t1 - t0 } else { 0 }
+}
+
+priv fn summarize_ms(samples_ns: [u64]) -> (f64, f64, f64) {
+    let n = samples_ns.len()
+    if n == 0 { return (0.0, 0.0, 0.0) }
+    let sum_ns: u64 = 0
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    for ns in samples_ns {
+        sum_ns = sum_ns.wrapping_add(ns)
+        xs.push(ns.to_f64() / 1.0e6)
+    }
+    std.perf.stats.sort_f64(mut xs)
+    let mean_ms = sum_ns.to_f64() / (n.to_f64() * 1.0e6)
+    let med_ms = std.perf.stats.median_sorted(xs.view_of())
+    let p95_ms = std.perf.stats.quantile_sorted(xs.view_of(), 0.95)
+    (mean_ms, med_ms, p95_ms)
+}
+
+@inline
+priv fn eval_pose_once(pose: gltf_render.LoadedScene, anim_opt: Option<u64>, t: f32) -> u64 {
+    let (worlds, vis) = gltf_render.evaluate_world_matrices_and_vis(pose, anim_opt, t)
+    let c: u64 = if vis.len() > 0 && vis[0] { 1 } else { 0 }
+    if worlds.len() > 0 {
+        c = c.wrapping_add(std.f32.to_bits(worlds[worlds.len() - 1].w_axis.y).to_u64())
+    }
+    if pose.skins.len() > 0 {
+        let jm = gltf_render.evaluate_joint_matrices(pose, worlds.view_of(), 0)
+        c = c.wrapping_add(jm.len())
+        if jm.len() > 0 {
+            c = c.wrapping_add(std.f32.to_bits(jm[jm.len() - 1].x_axis.x).to_u64())
+        }
+    }
+    c
 }
 
 priv fn parse_u64_arg(label: str, s: str) -> Option<u64> needs { std.sys.Stdio } {
@@ -92,20 +110,22 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
         } else {
             gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
         }
-        let t0 = std.perf.now_ns()
+        let samples_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
         let chk: u64 = 0
         for _ in 0..iters {
+            let t0 = std.perf.now_ns()
             if mode == "par" {
                 gltf_render.render_scene_with_atlas_ibl_par(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
             } else {
                 gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), .None, 1.0, cam, cfg, mut fb)
             }
+            let t1 = std.perf.now_ns()
+            samples_ns.push(elapsed_ns(t0, t1))
             chk = chk.wrapping_add(fb.stats.drawn_tris)
         }
-        let t1 = std.perf.now_ns()
-        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
+        let (ms, med_ms, p95_ms) = summarize_ms(samples_ns.view_of())
         let fhash = full_frame_hash(fb)
-        outln("mode=${mode} threads=${std.tasks.Tasks.width()} w=${w} h=${h} iters=${iters} ms_per_iter=${ms} drawn=${fb.stats.drawn_tris} culled=${fb.stats.culled_tris} chk=${chk} frame_hash=${fhash}")
+        outln("mode=${mode} threads=${std.tasks.Tasks.width()} w=${w} h=${h} iters=${iters} ms_per_iter=${ms} median_ms=${med_ms} p95_ms=${p95_ms} drawn=${fb.stats.drawn_tris} culled=${fb.stats.culled_tris} chk=${chk} frame_hash=${fhash}")
         return 0
     }
 
@@ -117,68 +137,63 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
             errln("pack_scene_into warmup mismatch: got ${warm}, expected ${len}")
             return 1
         }
-        let t0 = std.perf.now_ns()
+        let samples_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
         let last: i64 = 0
         for _ in 0..iters {
+            let t0 = std.perf.now_ns()
             last = gltf_render.pack_scene_into(scene, mut out_buf.view_of_mut())
+            let t1 = std.perf.now_ns()
+            samples_ns.push(elapsed_ns(t0, t1))
             if last != len.to_i64() {
                 errln("pack_scene_into byte length mismatch: got ${last}, expected ${len}")
                 return 1
             }
         }
-        let t1 = std.perf.now_ns()
-        let h: u64 = 14695981039346656037u64
-        for byte in out_buf.view_of() {
-            h = fnv1a_byte(h, byte)
-        }
+        let h = std.hash.fnv1a(out_buf.view_of())
         let _ = h.black_box()
-        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
-        outln("mode=pack bytes=${last} iters=${iters} ms_per_iter=${ms} hash=${h}")
+        let (ms, med_ms, p95_ms) = summarize_ms(samples_ns.view_of())
+        outln("mode=pack bytes=${last} iters=${iters} ms_per_iter=${ms} median_ms=${med_ms} p95_ms=${p95_ms} hash=${h}")
         return 0
     }
 
     let packed = gltf_render.pack_scene(scene)
     if mode == "unpack_pose" {
+        let parsed_bytes = gltf_render.packed_pose_parsed_bytes(scene)
         let _ = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("warmup: ${e.message}"); return 1 } }
-        let t0 = std.perf.now_ns()
+        let samples_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
         let chk: u64 = 0
         for _ in 0..iters {
+            let t0 = std.perf.now_ns()
             let p = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("unpack: ${e.message}"); return 1 } }
+            let t1 = std.perf.now_ns()
+            samples_ns.push(elapsed_ns(t0, t1))
             let c = p.nodes.len().wrapping_add(p.anims.len())
             if p.nodes.len() > 0 { c = c.wrapping_add(std.f32.to_bits(p.nodes[0].translation.x).to_u64()) }
             chk = chk.wrapping_add(c.black_box())
         }
-        let t1 = std.perf.now_ns()
-        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
-        outln("mode=unpack_pose bytes=${packed.len()} iters=${iters} ms_per_iter=${ms} chk=${chk}")
+        let (ms, med_ms, p95_ms) = summarize_ms(samples_ns.view_of())
+        outln("mode=unpack_pose bytes=${parsed_bytes} total_bytes=${packed.len()} iters=${iters} ms_per_iter=${ms} median_ms=${med_ms} p95_ms=${p95_ms} chk=${chk}")
         return 0
     }
 
     if mode == "eval_pose" {
         let pose = try { gltf_render.unpack_scene_pose(packed.view_of())? } catch { e => { errln("unpack: ${e.message}"); return 1 } }
         let anim_opt: Option<u64> = if pose.anims.len() > 0 { .Some(0) } else { .None }
-        let t0 = std.perf.now_ns()
+        // Warmup 1 iteration
+        let _ = eval_pose_once(pose, anim_opt, 0.0).black_box()
+        let samples_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
         let chk: u64 = 0
         let t: f32 = 0.0
         for _ in 0..iters {
-            let (worlds, vis) = gltf_render.evaluate_world_matrices_and_vis(pose, anim_opt, t)
-            let c: u64 = if vis.len() > 0 && vis[0] { 1 } else { 0 }
-            if worlds.len() > 0 {
-                c = c.wrapping_add(std.f32.to_bits(worlds[worlds.len() - 1].w_axis.y).to_u64())
-            }
-            if pose.skins.len() > 0 {
-                let jm = gltf_render.evaluate_joint_matrices(pose, worlds.view_of(), 0)
-                c = c.wrapping_add(jm.len())
-                if jm.len() > 0 {
-                    c = c.wrapping_add(std.f32.to_bits(jm[jm.len() - 1].x_axis.x).to_u64())
-                }
-            }
+            let t0 = std.perf.now_ns()
+            let c = eval_pose_once(pose, anim_opt, t)
+            let t1 = std.perf.now_ns()
+            samples_ns.push(elapsed_ns(t0, t1))
             chk = chk.wrapping_add(c.black_box())
             t = t + 0.033
         }
-        let t1 = std.perf.now_ns()
-        let ms = (t1 - t0).to_f64() / (iters.to_f64() * 1.0e6)
-        outln("mode=eval_pose nodes=${pose.nodes.len()} skins=${pose.skins.len()} iters=${iters} ms_per_iter=${ms} chk=${chk}")
+        let (ms, med_ms, p95_ms) = summarize_ms(samples_ns.view_of())
+        outln("mode=eval_pose nodes=${pose.nodes.len()} skins=${pose.skins.len()} iters=${iters} ms_per_iter=${ms} median_ms=${med_ms} p95_ms=${p95_ms} chk=${chk}")
         return 0
     }
 

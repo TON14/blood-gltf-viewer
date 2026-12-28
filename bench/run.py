@@ -125,7 +125,7 @@ def run_cmd(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> 
 
 def parse_kv(line: str) -> dict:
     out = {}
-    for m in re.finditer(r"([a-z_]+)=([-0-9.eE+a-z]+)", line):
+    for m in re.finditer(r"\b([a-z][a-z0-9_]*)=([-0-9.eE+a-z_]+)", line):
         k, v = m.group(1), m.group(2)
         if k == "frame_hash":
             out[k] = v
