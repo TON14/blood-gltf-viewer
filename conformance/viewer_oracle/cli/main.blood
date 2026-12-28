@@ -1,0 +1,237 @@
+namespace viewer_oracle_cli
+
+// Usage:
+//   viewer_oracle_cli <in.glb|.gltf|.bundle> <out.png> <w> <h> <anim_idx|-1> <time_sec>
+//                     <ex> <ey> <ez> <tx> <ty> <tz> <yfov> <znear> <zfar>
+//                     [--hdr <path>] [--env-strength <f32>] [--bundle]
+
+priv fn parent_dir(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(pos) => {
+            if pos == 0 { "/".clone() } else { path[0..pos].clone() }
+        },
+        .None => ".".clone(),
+    }
+}
+
+priv fn ends_with_ci_gltf(path: str) -> bool {
+    if path.len() < 5 { return false }
+    let s = path[(path.len() - 5)..path.len()]
+    s == ".gltf" || s == ".GLTF"
+}
+
+priv fn ends_with_ci_bundle(path: str) -> bool {
+    if path.len() < 7 { return false }
+    let s = path[(path.len() - 7)..path.len()]
+    s == ".bundle" || s == ".BUNDLE"
+}
+
+layer DirLoader(base_dir: str): gltf.ResourceLoader needs { std.sys.Fs } {
+    fn load(uri: str) -> Vec<u8> fails { gltf.Error } {
+        let safe = gltf.sanitize_relative_uri(uri)?
+        let full = "${base_dir}/${safe}"
+        try {
+            std.sys.Fs.read(full)?
+        } catch {
+            e => fail gltf.Error.new(.ResourceNotFound, "read failed ${full}: ${e}", 0)
+        }
+    }
+}
+
+priv fn outln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 15 {
+        outln("usage: viewer_oracle_cli <model> <out.png> <w> <h> <anim|-1> <t> <ex> <ey> <ez> <tx> <ty> <tz> <yfov> <znear> <zfar> [--hdr <path>] [--env-strength <f32>] [--bundle]")
+        return 2
+    }
+    let model_p = args[0]
+    let out_p = args[1]
+    let w = try { std.num.parse_u64(args[2])?.to_u32() } catch { _ => return 2 }
+    let h = try { std.num.parse_u64(args[3])?.to_u32() } catch { _ => return 2 }
+    let anim_i = try { std.num.parse_i64(args[4])? } catch { _ => return 2 }
+    let t_sec = try { std.num.parse_f64(args[5])?.to_f32() } catch { _ => return 2 }
+    let ex = try { std.num.parse_f64(args[6])?.to_f32() } catch { _ => return 2 }
+    let ey = try { std.num.parse_f64(args[7])?.to_f32() } catch { _ => return 2 }
+    let ez = try { std.num.parse_f64(args[8])?.to_f32() } catch { _ => return 2 }
+    let tx = try { std.num.parse_f64(args[9])?.to_f32() } catch { _ => return 2 }
+    let ty = try { std.num.parse_f64(args[10])?.to_f32() } catch { _ => return 2 }
+    let tz = try { std.num.parse_f64(args[11])?.to_f32() } catch { _ => return 2 }
+    let yfov = try { std.num.parse_f64(args[12])?.to_f32() } catch { _ => return 2 }
+    let znear = try { std.num.parse_f64(args[13])?.to_f32() } catch { _ => return 2 }
+    let zfar = try { std.num.parse_f64(args[14])?.to_f32() } catch { _ => return 2 }
+
+    let hdr_path: Option<str> = .None
+    let env_strength: f32 = 1.0
+    let is_bundle = ends_with_ci_bundle(model_p)
+    let ai: u64 = 15
+    while ai < args.len() {
+        let flag = args[ai]
+        if flag == "--hdr" {
+            if ai + 1 >= args.len() {
+                outln("missing value for --hdr")
+                return 2
+            }
+            hdr_path = .Some(args[ai + 1].clone())
+            ai = ai + 2
+        } else if flag == "--env-strength" {
+            if ai + 1 >= args.len() {
+                outln("missing value for --env-strength")
+                return 2
+            }
+            env_strength = try {
+                std.num.parse_f64(args[ai + 1])?.to_f32()
+            } catch {
+                _ => {
+                    outln("invalid --env-strength: ${args[ai + 1]}")
+                    return 2
+                }
+            }
+            ai = ai + 2
+        } else if flag == "--bundle" {
+            is_bundle = true
+            ai = ai + 1
+        } else {
+            outln("unknown flag: ${flag}")
+            return 2
+        }
+    }
+
+    let raw = try {
+        std.sys.Fs.read(model_p)?
+    } catch {
+        e => {
+            outln("read error: ${e}")
+            return 1
+        }
+    }
+    let limits = gltf.Limits.default()
+    let tl0 = std.perf.now_ns()
+    let scene = if is_bundle {
+        try {
+            gltf_render.load_gltf_bundle_with_atlas_limit(raw.view_of(), limits, gltf_render.DEFAULT_MAX_ATLAS_BYTES)?
+        } catch {
+            e => {
+                outln("load bundle error: ${e.message}")
+                return 1
+            }
+        }
+    } else if ends_with_ci_gltf(model_p) {
+        let dir = parent_dir(model_p)
+        try {
+            provide { DirLoader(dir) } {
+                gltf_render.load_gltf_with(raw.view_of(), [], limits)?
+            }
+        } catch {
+            e => {
+                outln("load gltf error: ${e.message}")
+                return 1
+            }
+        }
+    } else {
+        try {
+            gltf_render.load_glb(raw.view_of(), limits)?
+        } catch {
+            e => {
+                outln("load glb error: ${e.message}")
+                return 1
+            }
+        }
+    }
+    let tl1 = std.perf.now_ns()
+    let load_ms = (tl1 - tl0).to_f64() / 1.0e6
+
+    let bake_ms: f64 = 0.0
+    let ibl_opt: Option<gltf_render.IblEnv> = match hdr_path {
+        .Some(hp) => {
+            let hdr_raw = try {
+                std.sys.Fs.read(hp)?
+            } catch {
+                e => {
+                    outln("hdr read error: ${e}")
+                    return 1
+                }
+            }
+            let tb0 = std.perf.now_ns()
+            let baked = try {
+                gltf_render.bake_ibl(hdr_raw.view_of(), 64, 64, 5, 32)?
+            } catch {
+                e => {
+                    outln("ibl bake error: ${e.message}")
+                    return 1
+                }
+            }
+            let tb1 = std.perf.now_ns()
+            bake_ms = (tb1 - tb0).to_f64() / 1.0e6
+            .Some(move baked)
+        },
+        .None => .None,
+    }
+
+    let cam = gltf_render.Camera {
+        eye: math.Vec3.new(ex, ey, ez),
+        target: math.Vec3.new(tx, ty, tz),
+        up: math.Vec3.Y,
+        yfov,
+        znear,
+        zfar,
+    }
+    let anim_opt: Option<u64> = if anim_i >= 0 { .Some(anim_i.to_u64()) } else { .None }
+    let cfg = gltf_render.RenderConfig {
+        bg_rgba: [0, 0, 0, 0],
+        unlit_mode: false,
+        anim_index: anim_opt,
+        time_sec: t_sec,
+        key_light_dir: math.Vec3.new(0.45, 0.75, 0.50).normalize_or_zero(),
+        ambient_strength: 0.35,
+    }
+    let t0 = std.perf.now_ns()
+    let fb = try {
+        gltf_render.Framebuffer.new(w, h)?
+    } catch {
+        e => {
+            outln("fb error: ${e.message}")
+            return 1
+        }
+    }
+    gltf_render.render_scene_with_atlas_ibl(scene, scene.tex_atlas.view_of(), ibl_opt, env_strength, cam, cfg, mut fb)
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1.0e6
+    let png = try {
+        fb.to_png()?
+    } catch {
+        e => {
+            outln("png error: ${e.message}")
+            return 1
+        }
+    }
+    try {
+        std.sys.Fs.write(out_p, png)?
+    } catch {
+        e => {
+            outln("write error: ${e}")
+            return 1
+        }
+    }
+    outln("ok meshes=${fb.stats.mesh_count} tris=${fb.stats.tri_count} drawn=${fb.stats.drawn_tris} culled=${fb.stats.culled_tris} tex=${fb.stats.tex_count} tex_skipped=${fb.stats.tex_skipped} anims=${fb.stats.anim_count} load_ms=${load_ms} bake_ms=${bake_ms} render_ms=${ms}")
+    0
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host } { run() }
+    if code != 0 {
+        // exit non-zero cleanly via panic-free assert? Actually Blood main returns ()
+        // so write error message above; let's check std.os.exit if available later.
+        assert(false)
+    }
+}

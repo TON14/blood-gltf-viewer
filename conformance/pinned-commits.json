@@ -1,0 +1,58 @@
+{
+  "schema": "blood-gltf-viewer-pins-v1",
+  "blood": {
+    "repo": "https://github.com/anomalyco/blood",
+    "tag": "v0.0.25",
+    "version": "0.0.25",
+    "linux_x86_64_url": "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz",
+    "linux_x86_64_sha256": "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  },
+  "blender": {
+    "version": "5.1.2",
+    "linux_x64_url": "https://download.blender.org/release/Blender5.1/blender-5.1.2-linux-x64.tar.xz",
+    "linux_x64_sha256": "aaccb355f50183979b698bcce7467103a76261b5fa59f4972295842662a285fb"
+  },
+  "upstreams": {
+    "glTF-Sample-Assets": {
+      "url": "https://github.com/KhronosGroup/glTF-Sample-Assets.git",
+      "commit": "6927e3f720516e33929f0361d564a2c075f4b3d2",
+      "models_subdir": "Models",
+      "sparse_paths": [
+        "Models/ABeautifulGame/glTF",
+        "Models/ABeautifulGame/glTF-Binary-KTX-ETC1S-Draco",
+        "Models/AnisotropyBarnLamp/glTF",
+        "Models/AnisotropyBarnLamp/glTF-KTX-BasisU",
+        "Models/Avocado/glTF",
+        "Models/Avocado/glTF-Draco",
+        "Models/BarramundiFish/glTF-Draco",
+        "Models/BoomBox/glTF-Draco",
+        "Models/Box/glTF-Draco",
+        "Models/BoxTextured/glTF-Binary",
+        "Models/BrainStem/glTF",
+        "Models/BrainStem/glTF-Draco",
+        "Models/BrainStem/glTF-Meshopt",
+        "Models/CarConcept/glTF",
+        "Models/CarConcept/glTF-KTX-BasisU-Draco",
+        "Models/CesiumMan/glTF-Binary",
+        "Models/CesiumMan/glTF-Draco",
+        "Models/CesiumMilkTruck/glTF-Draco",
+        "Models/Corset/glTF-Draco",
+        "Models/DamagedHelmet/glTF-Binary",
+        "Models/Duck/glTF-Binary",
+        "Models/Duck/glTF-Draco",
+        "Models/FlightHelmet/glTF",
+        "Models/FlightHelmet/glTF-KTX-BasisU",
+        "Models/Lantern/glTF-Draco",
+        "Models/MorphPrimitivesTest/glTF",
+        "Models/MorphPrimitivesTest/glTF-Draco",
+        "Models/RiggedFigure/glTF-Draco",
+        "Models/RiggedSimple/glTF-Draco",
+        "Models/StainedGlassLamp/glTF",
+        "Models/StainedGlassLamp/glTF-KTX-BasisU",
+        "Models/SunglassesKhronos/glTF-Draco",
+        "Models/VirtualCity/glTF-Draco",
+        "Models/WaterBottle/glTF-Draco"
+      ]
+    }
+  }
+}
